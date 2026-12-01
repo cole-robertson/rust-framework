@@ -81,7 +81,7 @@ DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc
 
 The path is relative to your application's root directory. `mode=rwc` creates the file on first use, provided the parent directory already exists.
 
-You may also set SQLite's [`journal_mode`](https://www.sqlite.org/pragma.html#pragma_journal_mode), [`synchronous`](https://www.sqlite.org/pragma.html#pragma_synchronous), and `busy_timeout` (in milliseconds) in the URL. Options you leave out keep SQLite's defaults. For example, the `wal` journal mode lets reads continue while another connection writes:
+You may also set SQLite's [`journal_mode`](https://www.sqlite.org/pragma.html#pragma_journal_mode), [`synchronous`](https://www.sqlite.org/pragma.html#pragma_synchronous), and `busy_timeout` (in milliseconds) in the URL. Options you leave out keep their defaults. For example, the `wal` journal mode lets reads continue while another connection writes:
 
 ```ini
 DATABASE_URL=sqlite://storage/app/database.sqlite?mode=rwc&journal_mode=wal&synchronous=normal
