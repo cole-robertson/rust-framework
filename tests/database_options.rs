@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use laravel::config::Env;
 use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source};
-use laravel::db::sqlx::{self, Row, Sqlite, sqlite::SqliteConnectOptions};
+use laravel::db::sqlx::{self, ConnectOptions as _, Row, Sqlite, sqlite::SqliteConnectOptions};
 use laravel::db::{Backend, DatabaseManager, Driver};
 
 fn manager() -> DatabaseManager {
@@ -60,6 +60,44 @@ fn native_paths_are_relative_to_base_and_hosts_are_rejected() -> laravel::Result
     let options = Sqlite::options(&config.source, Path::new("/application"), None)?;
     assert_eq!(options.get_filename(), Path::new("/application/app.sqlite"));
     assert!(Sqlite::options(&config.source, Path::new("/application"), Some("host")).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_urls_accept_journal_mode_synchronous_and_busy_timeout() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let connection = manager().connect(ConnectionConfig::new(format!(
+        "sqlite://{}?mode=rwc&journal_mode=wal&synchronous=normal&busy_timeout=1500",
+        directory.path().join("app.sqlite").display()
+    )))?;
+    assert_eq!(
+        connection
+            .query("PRAGMA journal_mode")
+            .scalar::<String>()
+            .await?
+            .as_deref(),
+        Some("wal")
+    );
+    assert_eq!(connection.query("PRAGMA synchronous").scalar::<i64>().await?, Some(1));
+    assert_eq!(
+        connection.query("PRAGMA busy_timeout").scalar::<i64>().await?,
+        Some(1500)
+    );
+
+    let options = |url: &str| Sqlite::options(&ConnectionConfig::new(url).source, Path::new("/"), None);
+    let memory = options("sqlite://?mode=memory&cache=shared&synchronous=off")?.to_url_lossy();
+    assert!(memory.as_str().contains("mode=memory"), "{memory}");
+    assert!(memory.as_str().contains("cache=shared"), "{memory}");
+    assert_eq!(
+        options("sqlite::memory:?busy_timeout=5s").unwrap_err().to_string(),
+        r#"unknown value "5s" for `busy_timeout`"#
+    );
+    assert!(
+        options("sqlite::memory:?journal_mode=sideways")
+            .unwrap_err()
+            .to_string()
+            .contains("journal_mode")
+    );
     Ok(())
 }
 

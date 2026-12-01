@@ -221,7 +221,10 @@ impl Backend for sqlx::Sqlite {
         if host.is_some() {
             return Err(crate::error::fail("SQLite doesn't support database host overrides"));
         }
-        let options = connect_options::<Self>(source)?;
+        let options = match source {
+            Source::Url(url) => sqlite_url_options(url)?,
+            native => connect_options::<Self>(native)?,
+        };
         let path = options.get_filename();
         if path == Path::new(":memory:") || path.is_absolute() {
             return Ok(options);
@@ -245,4 +248,45 @@ impl Backend for sqlx::Sqlite {
             .and_then(|code| code.parse::<u32>().ok())
             .is_some_and(|code| matches!(code & 0xff, 5 | 6))
     }
+}
+
+/// Parses a SQLite URL, applying the `journal_mode`, `synchronous`, and `busy_timeout` (in
+/// milliseconds) options that Laravel PHP accepts and `SQLx` doesn't.
+#[cfg(feature = "database-sqlite")]
+fn sqlite_url_options(url: &str) -> Result<sqlx::sqlite::SqliteConnectOptions> {
+    const PRAGMAS: [&str; 3] = ["journal_mode", "synchronous", "busy_timeout"];
+
+    let Some((database, query)) = url.split_once('?') else {
+        return Ok(url.parse()?);
+    };
+    let (pragmas, rest): (Vec<_>, Vec<_>) =
+        url::form_urlencoded::parse(query.as_bytes()).partition(|(key, _)| PRAGMAS.contains(&&**key));
+    if pragmas.is_empty() {
+        return Ok(url.parse()?);
+    }
+
+    let mut url = database.to_owned();
+    if !rest.is_empty() {
+        url.push('?');
+        url.push_str(
+            &url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(rest)
+                .finish(),
+        );
+    }
+    let mut options: sqlx::sqlite::SqliteConnectOptions = url.parse()?;
+    for (key, value) in pragmas {
+        options = match &*key {
+            "journal_mode" => options.journal_mode(value.parse()?),
+            "synchronous" => options.synchronous(value.parse()?),
+            _ => {
+                let millis = value
+                    .parse()
+                    .map_err(|_| crate::error::fail(format!("unknown value {value:?} for `busy_timeout`")))?;
+                options.busy_timeout(std::time::Duration::from_millis(millis))
+            }
+        };
+    }
+
+    Ok(options)
 }
