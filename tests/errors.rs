@@ -1604,3 +1604,162 @@ async fn error_pages_have_no_nonce_without_one() {
         .assert_see_html("<style>")
         .assert_dont_see_html("nonce=");
 }
+
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
+#[error("unprocessable domain rule")]
+#[status(422)]
+struct DomainValidationError;
+
+#[tokio::test]
+async fn error_frames_fall_back_to_caller_location_without_debug_or_backtraces() {
+    let reported: Arc<Mutex<Vec<Vec<laravel::errors::Frame>>>> = Arc::default();
+    let captured = Arc::clone(&reported);
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/fail", || async { Err::<&str, _>(laravel::Error::msg("boom")) });
+            });
+        })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| {
+                captured.lock().unwrap().push(error.frames());
+            });
+        })
+        .create();
+
+    app.get("/fail")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("boom");
+
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(
+        reported[0].len(),
+        1,
+        "only caller-location fallback without backtrace capture"
+    );
+    let frame = &reported[0][0];
+    assert!(frame.function.is_none());
+    assert!(
+        frame
+            .file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("tests/errors.rs")),
+        "{frame:?}"
+    );
+    assert!(frame.line.is_some());
+    assert!(frame.in_app);
+}
+
+#[tokio::test]
+async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside_debug_mode() {
+    type Reported = Vec<(String, Vec<laravel::errors::Frame>)>;
+
+    let reported: Arc<Mutex<Reported>> = Arc::default();
+    let captured = Arc::clone(&reported);
+
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/fail", || async {
+                    Err::<&str, _>(laravel::Error::msg("production outage"))
+                });
+                route.get("/panic", panicking_handler);
+            });
+        })
+        .with_errors(move |errors, _| {
+            errors.capture_backtraces(true).report_all(move |error| {
+                captured.lock().unwrap().push((error.to_string(), error.frames()));
+            });
+        })
+        .create();
+
+    app.get("/fail")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("production outage");
+    app.get("/panic")
+        .await
+        .assert_internal_server_error()
+        .assert_see("Server Error")
+        .assert_dont_see("boom");
+
+    let reported = reported.lock().unwrap();
+    assert_eq!(reported.len(), 2);
+
+    let (fail_msg, fail_frames) = &reported[0];
+    assert_eq!(fail_msg, "production outage");
+    assert!(
+        fail_frames.len() > 1,
+        "expected full backtrace frames, got {fail_frames:?}"
+    );
+    assert!(
+        fail_frames.iter().any(|frame| {
+            frame.in_app
+                && frame.function.is_some()
+                && frame
+                    .file
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with("tests/errors.rs"))
+        }),
+        "expected an in-app frame pointing to tests/errors.rs: {fail_frames:?}"
+    );
+
+    let (panic_msg, panic_frames) = &reported[1];
+    assert!(panic_msg.contains("boom"), "{panic_msg}");
+    assert!(
+        panic_frames.len() > 1,
+        "expected full backtrace frames for panic, got {panic_frames:?}"
+    );
+    assert!(
+        panic_frames.iter().any(|frame| frame.in_app),
+        "expected an in-app frame for caught panic: {panic_frames:?}"
+    );
+}
+
+#[tokio::test]
+async fn capture_backtraces_skips_client_errors() {
+    let app = Application::configure()
+        .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
+        .with_errors(|errors, _| {
+            errors.capture_backtraces(true);
+        })
+        .create();
+
+    app.scope(async || {
+        let not_found = laravel::abort(404);
+        let payment_required = laravel::Error::new(402, std::io::Error::other("card declined"));
+        let derived_client: laravel::Error = DomainValidationError.into();
+        let server_error = laravel::Error::msg("unexpected failure");
+
+        for (label, error) in [
+            ("abort(404)", not_found),
+            ("Error::new(402)", payment_required),
+            ("#[status(422)]", derived_client),
+        ] {
+            let frames = error.frames();
+            assert_eq!(
+                frames.len(),
+                1,
+                "{label} should skip backtrace capture and fall back to caller location: {frames:?}"
+            );
+            assert!(
+                frames[0].function.is_none(),
+                "{label} should not have a captured backtrace: {frames:?}"
+            );
+        }
+
+        let server_frames = server_error.frames();
+        assert!(
+            server_frames.len() > 1,
+            "5xx error should capture a backtrace when capture_backtraces(true): {server_frames:?}"
+        );
+    })
+    .await;
+}

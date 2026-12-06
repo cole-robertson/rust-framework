@@ -153,7 +153,7 @@ impl std::error::Error for Panic {}
 pub struct PanicLocation {
     pub file: String,
     pub line: u32,
-    column: u32,
+    pub column: u32,
 }
 
 impl fmt::Display for PanicLocation {

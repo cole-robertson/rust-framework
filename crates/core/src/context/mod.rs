@@ -433,6 +433,10 @@ impl Context {
         self
     }
 
+    pub(crate) fn captures_error_backtraces(&self) -> bool {
+        self.state.app.reporter.capture_backtraces()
+    }
+
     /// Returns the context of the current task, or `None` outside the application, such as in a
     /// task spawned with `tokio::spawn`.
     pub fn current() -> Option<Self> {

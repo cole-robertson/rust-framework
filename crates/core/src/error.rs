@@ -54,6 +54,26 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 ///     Ok(())
 /// }
 /// ```
+/// One resolved frame from an [`Error`]'s stack trace, returned by [`Error::frames`].
+///
+/// Reporters such as Sentry, Bugsnag, or Railwatch can inspect `frames()` to send structured
+/// stack traces without parsing `std::backtrace::Backtrace`'s display output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Frame {
+    /// The demangled symbol name of the function, when debug symbols are present.
+    pub function: Option<String>,
+    /// The source file path, normalized with dependency paths trimmed to their crate directory.
+    pub file: Option<String>,
+    /// The 1-based line number in `file`, when debug symbols are present.
+    pub line: Option<u32>,
+    /// The 1-based column number in `file`, when available.
+    pub column: Option<u32>,
+    /// Whether this frame belongs to the application's own code rather than the Rust standard
+    /// library, a Cargo dependency, or Laravel itself.
+    pub in_app: bool,
+}
+
 #[must_use = "an error does nothing unless it's returned: use `laravel::abort!(403)`, or `return Err(..)`"]
 #[derive(Clone)]
 pub struct Error(Arc<Inner>);
@@ -85,9 +105,7 @@ impl Error {
     where
         E: Into<anyhow::Error>,
     {
-        let mut error = Self::from_error(error);
-        Arc::make_mut(&mut error.0).status = Some(status.into_status_code());
-        error
+        Self::from_error_with_status(Some(status.into_status_code()), error)
     }
 
     /// Creates a `500` error whose message is for developers, such as
@@ -120,16 +138,29 @@ impl Error {
     where
         E: Into<anyhow::Error>,
     {
-        Self(Arc::new(Inner {
+        Self::from_error_with_status(None, error)
+    }
+
+    #[track_caller]
+    fn from_error_with_status<E>(status: Option<StatusCode>, error: E) -> Self
+    where
+        E: Into<anyhow::Error>,
+    {
+        // Expected 4xx client errors (such as `abort(404)` or `#[status(422)]`) never pay for a stack walk.
+        let mut error = Self(Arc::new(Inner {
             inner: Arc::new(error.into()),
             context: Vec::new(),
             type_name: type_name::<E>(),
-            status: None,
+            status,
             headers: None,
             location: Some(Location::caller()),
             states_its_causes: false,
-            trace: wants_trace().then(|| Arc::new(backtrace::Backtrace::new_unresolved())),
-        }))
+            trace: None,
+        }));
+        if wants_trace() && error.status().is_server_error() {
+            Arc::make_mut(&mut error.0).trace = Some(Arc::new(backtrace::Backtrace::new_unresolved()));
+        }
+        error
     }
 
     /// Adds a header to the error's response, such as `Retry-After` on a `429` or
@@ -310,6 +341,70 @@ impl Error {
         let backtrace = self.0.inner.backtrace();
 
         (backtrace.status() == BacktraceStatus::Captured).then_some(backtrace)
+    }
+
+    /// Returns the structured stack frames captured when this error or panic was created.
+    ///
+    /// Frames are captured automatically in debug mode (`APP_DEBUG=true`) or when
+    /// `Errors::capture_backtraces(true)` is enabled, and only for server errors (`5xx`) and
+    /// panics—client errors such as `abort(404)` never capture a backtrace. Symbols are resolved
+    /// lazily when `frames()` is called.
+    ///
+    /// When no backtrace was captured (or debug symbols aren't available), falls back to a single
+    /// frame from [`Error::location`] or the caught panic's source location when present.
+    #[must_use]
+    pub fn frames(&self) -> Vec<Frame> {
+        if let Some(trace) = &self.0.trace {
+            let mut resolved = trace.as_ref().clone();
+            resolved.resolve();
+
+            let mut frames = Vec::new();
+            for symbol in resolved.frames().iter().flat_map(backtrace::BacktraceFrame::symbols) {
+                let raw_file = symbol.filename().map(|path| path.to_string_lossy().into_owned());
+                let function = symbol.name().map(|name| name.to_string());
+                if raw_file.is_none() && function.is_none() {
+                    continue;
+                }
+                let in_app = raw_file.as_deref().is_some_and(is_app_source_path);
+                let file = raw_file.as_deref().map(|path| source_path(path).to_owned());
+                frames.push(Frame {
+                    function,
+                    file,
+                    line: symbol.lineno(),
+                    column: symbol.colno(),
+                    in_app,
+                });
+            }
+            if !frames.is_empty() {
+                return frames;
+            }
+        }
+
+        if let Some(location) = self.location() {
+            let raw = location.file();
+            return vec![Frame {
+                function: None,
+                file: Some(source_path(raw).to_owned()),
+                line: Some(location.line()),
+                column: Some(location.column()),
+                in_app: is_app_source_path(raw),
+            }];
+        }
+
+        if let Some(panic) = self.downcast_ref::<crate::errors::panic::Panic>()
+            && let Some(location) = panic.location()
+        {
+            let raw = location.file.as_str();
+            return vec![Frame {
+                function: None,
+                file: Some(source_path(raw).to_owned()),
+                line: Some(location.line),
+                column: Some(location.column),
+                in_app: is_app_source_path(raw),
+            }];
+        }
+
+        Vec::new()
     }
 }
 
@@ -532,10 +627,43 @@ impl fmt::Display for Error {
     }
 }
 
-/// Whether a new error or panic records its backtrace for the debug page. Recording costs
-/// microseconds, and only a rendered error resolves its frames.
+/// Whether a new server error or panic records its backtrace for the debug page or error
+/// reporters. Recording an unresolved backtrace costs a few microseconds, and symbols are
+/// resolved lazily only when rendered or inspected via [`Error::frames`].
 pub(crate) fn wants_trace() -> bool {
-    crate::context::Context::current().is_some_and(|context| context.config().app.debug)
+    crate::context::Context::current()
+        .is_some_and(|context| context.config().app.debug || context.captures_error_backtraces())
+}
+
+fn is_app_source_path(raw: &str) -> bool {
+    let normalized = raw.replace('\\', "/");
+    if normalized.contains("/registry/src/")
+        || normalized.contains("/git/checkouts/")
+        || normalized.starts_with("/rustc/")
+        || normalized.contains("/rustlib/src/")
+        || normalized.starts_with("/usr/")
+        || normalized.starts_with("vendor/")
+        || normalized.starts_with("target/")
+        || normalized.contains("/vendor/")
+        || normalized.contains("/target/")
+    {
+        return false;
+    }
+
+    // Exclude the framework's own crates when built as a workspace or path dependency.
+    let framework_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .ok();
+    if let Some(root) = framework_root
+        && let Ok(path) = std::path::Path::new(raw).canonicalize()
+        && path.starts_with(&root)
+        && (path.starts_with(root.join("src")) || path.starts_with(root.join("crates")))
+    {
+        return false;
+    }
+
+    true
 }
 
 /// A source file's path for an error's location. A dependency's path starts at its crate's

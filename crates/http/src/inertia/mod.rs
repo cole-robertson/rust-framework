@@ -696,12 +696,30 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
     async fn handle(&self, request: Request, next: Next) -> Result<crate::http::Response> {
         let middleware = &self.0;
         let failure = Arc::default();
+        let render_span: Arc<Mutex<Option<tracing::Span>>> = Arc::default();
+        let partial_component = (request.headers().contains_key(::inertia::header::PARTIAL_ONLY)
+            || request.headers().contains_key(::inertia::header::PARTIAL_EXCEPT))
+        .then(|| {
+            request
+                .headers()
+                .get(::inertia::header::PARTIAL_COMPONENT)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        })
+        .flatten();
+        let partial = partial_component.is_some();
         if let Some(capture) = request.extension::<devtools::Capture>() {
             capture.mark(&request);
         }
 
-        let layer = InertiaLayer::new(middleware.configure(config(middleware, &failure, &request)))
-            .session(|parts| parts.extensions.get::<crate::session::Session>().cloned());
+        let layer = InertiaLayer::new(middleware.configure(config(
+            middleware,
+            &failure,
+            &render_span,
+            partial_component,
+            &request,
+        )))
+        .session(|parts| parts.extensions.get::<crate::session::Session>().cloned());
         let shared = middleware.share(&request).await?;
         let error_page = middleware.error_page().map(str::to_owned);
         let session = request.extension::<crate::session::Session>().cloned();
@@ -711,6 +729,8 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
         let flashed = OnceLock::new();
         let flashed = &flashed;
 
+        let render_span_for_handler = Arc::clone(&render_span);
+        let render_span_for_failure = Arc::clone(&render_span);
         let response = layer
             .handle_with(
                 request.into_http(),
@@ -722,7 +742,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                         .expect("InertiaLayer installs Inertia before calling its handler");
                     if let Some(context) = Context::current() {
                         bind(&context, Some(inertia.clone()));
-                        share_head(&inertia, &context, false);
+                        share_head(&inertia, &context, false, Arc::clone(&render_span_for_handler), partial);
                     }
 
                     for (key, prop) in shared {
@@ -748,8 +768,21 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                 |error| {
                     let type_name = error.type_name();
                     let error = Error::from_boxed(error.into_inner(), type_name);
+                    if let Some(span) = render_span_for_failure
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                    {
+                        crate::foundation::telemetry::fail(&span, &error);
+                    }
 
-                    render_prop_failure(&**middleware, error, handled.get())
+                    render_prop_failure(
+                        &**middleware,
+                        error,
+                        handled.get(),
+                        Arc::clone(&render_span_for_failure),
+                        partial,
+                    )
                 },
             )
             .await;
@@ -757,10 +790,16 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
             bind(&context, None);
         }
 
+        let finished_span = render_span.lock().unwrap_or_else(PoisonError::into_inner).take();
+
         // Inertia's root view can't return an error, so defer failures to the normal error boundary...
         if let Some(error) = failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            if let Some(span) = finished_span {
+                crate::foundation::telemetry::fail(&span, &error);
+            }
             return Err(error);
         }
+        drop(finished_span);
 
         let mut response = crate::http::Response::from_http(response.unwrap_or_else(|never| match never {}));
         // A version reload renders no page, so keep the flash data for the full page load that follows...
@@ -786,10 +825,61 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
 /// the render, because Inertia's client adds the head prop's strings to the document head as
 /// markup. On an error page, which `rescue` renders, the head replaces such a prop instead, so
 /// that the error page still renders.
-fn share_head(inertia: &::inertia::Inertia, context: &Context, rescue: bool) {
+fn start_render_span(partial: bool) -> tracing::Span {
+    tracing::debug_span!(
+        target: crate::foundation::telemetry::INERTIA_TARGET,
+        "inertia",
+        otel.name = "inertia",
+        otel.status_code = tracing::field::Empty,
+        inertia.component = tracing::field::Empty,
+        inertia.partial = partial,
+        inertia.props_bytes = tracing::field::Empty,
+    )
+}
+
+fn record_page_span(span: &tracing::Span, page: &::inertia::Page, partial_component: Option<&str>) {
+    if span.is_disabled() {
+        return;
+    }
+
+    struct ByteCounter(u64);
+
+    impl std::io::Write for ByteCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    span.record("otel.name", page.component.as_str());
+    span.record("inertia.component", page.component.as_str());
+    span.record("inertia.partial", partial_component == Some(page.component.as_str()));
+    let mut counter = ByteCounter(0);
+    if serde_json::to_writer(&mut counter, &page.props).is_ok() {
+        span.record("inertia.props_bytes", i64::try_from(counter.0).unwrap_or(i64::MAX));
+    }
+}
+
+fn share_head(
+    inertia: &::inertia::Inertia,
+    context: &Context,
+    rescue: bool,
+    render_span: Arc<Mutex<Option<tracing::Span>>>,
+    partial: bool,
+) {
     let name = context.part::<crate::head::HeadConfig>().inertia_prop_name().to_owned();
 
     inertia.before_render(move |shared, page| {
+        let replaced = render_span
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(start_render_span(partial));
+        drop(replaced);
+
         if !rescue {
             guard_head_prop(&name, "shared", shared.keys())?;
             guard_head_prop(&name, "page", page.keys())?;
@@ -824,6 +914,8 @@ async fn render_prop_failure<M: Middleware>(
     middleware: &M,
     error: Error,
     request: Option<&Arc<http::request::Parts>>,
+    render_span: Arc<Mutex<Option<tracing::Span>>>,
+    partial: bool,
 ) -> axum::response::Response {
     let (Some(context), Some(parts)) = (Context::current(), request) else {
         return error.into_response();
@@ -843,7 +935,7 @@ async fn render_prop_failure<M: Middleware>(
             }
             Err(share_error) => crate::report(share_error),
         }
-        share_head(inertia, &context, true);
+        share_head(inertia, &context, true, render_span, partial);
     }
 
     context.part::<crate::errors::ErrorHandler>().respond(error, &request)
@@ -980,7 +1072,13 @@ fn error_pages(inertia: ::inertia::Inertia, component: String) -> ErrorPages {
     }))
 }
 
-fn config<T: Middleware>(middleware: &Arc<T>, failure: &Arc<Mutex<Option<Error>>>, request: &Request) -> Config {
+fn config<T: Middleware>(
+    middleware: &Arc<T>,
+    failure: &Arc<Mutex<Option<Error>>>,
+    render_span: &Arc<Mutex<Option<tracing::Span>>>,
+    partial_component: Option<String>,
+    request: &Request,
+) -> Config {
     let settings = request.shared_config();
     let vite = crate::view::assets(&settings);
     let capture = request.extension::<devtools::Capture>().cloned();
@@ -990,10 +1088,19 @@ fn config<T: Middleware>(middleware: &Arc<T>, failure: &Arc<Mutex<Option<Error>>
         failure: Arc::clone(failure),
         discovery: capture.as_ref().map(devtools::Capture::discovery),
     });
-    let config = match capture {
-        Some(capture) => config.observe_page(move |page| capture.page(page)),
-        None => config,
-    };
+    let render_span = Arc::clone(render_span);
+    let config = config.observe_page(move |page| {
+        if let Some(capture) = &capture {
+            capture.page(page);
+        }
+        let guard = render_span.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(span) = guard.as_ref() {
+            record_page_span(span, page, partial_component.as_deref());
+        } else {
+            let span = start_render_span(partial_component.as_deref() == Some(page.component.as_str()));
+            record_page_span(&span, page, partial_component.as_deref());
+        }
+    });
 
     let config = match middleware.version() {
         Some(version) => config.version(version),

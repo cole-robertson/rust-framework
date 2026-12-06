@@ -171,6 +171,13 @@ async fn charge() -> laravel::Result<String> {
             .await?;
         savepoint.commit().await?;
         tx.commit().await?;
+        let mut cursor = db::query!(connection, "select 1 union all select 2").cursor();
+        let mut streamed_rows = 0usize;
+        while let Some(row) = cursor.next().await {
+            row?;
+            streamed_rows += 1;
+        }
+        assert_eq!(streamed_rows, 2);
         let _ = db::query!(connection, "select * from missing_table").select().await;
     }
     laravel::mail::to("taylor@laravel.com")
@@ -444,7 +451,10 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
         assert_eq!(query.status, Status::Unset);
         let attributes = attributes_of(query);
         assert_eq!(attributes["db.system.name"], Value::from("sqlite"));
+        assert_eq!(attributes["db.connection.name"], Value::from("on-demand"));
+        assert_eq!(attributes["db.in_transaction"], Value::from(false));
         assert_eq!(attributes["db.operation.name"], Value::from("SELECT"));
+        assert_eq!(attributes["db.row_count"], Value::I64(1));
         assert!(!attributes.contains_key("db.collection.name"));
         assert_eq!(
             attributes["db.query.text"],
@@ -452,19 +462,32 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
             "literals are replaced"
         );
 
-        for (span_name, operation, table) in [
-            ("CREATE orders", "CREATE", "orders"),
-            ("INSERT orders", "INSERT", "orders"),
-            ("SELECT orders", "SELECT", "orders"),
-            ("UPDATE orders", "UPDATE", "orders"),
-            ("DELETE orders", "DELETE", "orders"),
+        let cursor_span = spans
+            .iter()
+            .find(|span| {
+                span.name == "SELECT"
+                    && attributes_of(span).get("db.query.text") == Some(&Value::from("select ? union all select ?"))
+            })
+            .expect("the cursor SELECT span");
+        assert_eq!(attributes_of(cursor_span)["db.row_count"], Value::I64(2));
+        assert_eq!(attributes_of(cursor_span)["db.in_transaction"], Value::from(false));
+
+        for (span_name, operation, table, in_tx, row_count) in [
+            ("CREATE orders", "CREATE", "orders", false, 0i64),
+            ("INSERT orders", "INSERT", "orders", false, 1),
+            ("SELECT orders", "SELECT", "orders", false, 1),
+            ("UPDATE orders", "UPDATE", "orders", true, 1),
+            ("DELETE orders", "DELETE", "orders", true, 1),
         ] {
             let span = find(&spans, span_name);
             assert_eq!(span.span_kind, SpanKind::Client);
             assert_eq!(span.parent_span_id, request.span_context.span_id());
             let attributes = attributes_of(span);
+            assert_eq!(attributes["db.connection.name"], Value::from("on-demand"));
+            assert_eq!(attributes["db.in_transaction"], Value::from(in_tx));
             assert_eq!(attributes["db.operation.name"], Value::from(operation));
             assert_eq!(attributes["db.collection.name"], Value::from(table));
+            assert_eq!(attributes["db.row_count"], Value::I64(row_count));
         }
 
         // A transaction's steps are spans of their own, in order, under the request...

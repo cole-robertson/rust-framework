@@ -714,7 +714,7 @@ impl Locked {
             }
         };
 
-        let span = super::query::span(driver, &display_sql);
+        let span = super::query::span(driver, entry.name.as_str(), &display_sql, true);
         let connection: &mut DriverConn = &mut self.physical.connection;
         let started = std::time::Instant::now();
         let result = tracing::Instrument::instrument(connection.execute_simple(&exec_sql), span.clone())

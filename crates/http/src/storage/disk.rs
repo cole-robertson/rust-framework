@@ -1,4 +1,12 @@
-use std::{fmt, pin::Pin, sync::Arc, time::SystemTime};
+use std::{
+    fmt,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::SystemTime,
+};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
@@ -881,35 +889,136 @@ macro_rules! on_driver {
 }
 
 impl Store {
+    fn driver_name(&self) -> &'static str {
+        match self {
+            Self::Local(_) => "local",
+            #[cfg(feature = "s3")]
+            Self::S3(_) => "s3",
+            Self::LaravelCloud(_) => "laravel_cloud",
+        }
+    }
+
+    fn span(&self, name: &'static str, operation: &'static str, path: &str) -> tracing::Span {
+        let span = tracing::debug_span!(
+            target: crate::foundation::telemetry::STORAGE_TARGET,
+            "storage",
+            otel.name = name,
+            otel.kind = "client",
+            otel.status_code = tracing::field::Empty,
+            storage.driver = self.driver_name(),
+            storage.operation = operation,
+            storage.path = tracing::field::Empty,
+            storage.bytes = tracing::field::Empty,
+        );
+        if !span.is_disabled() {
+            span.record("storage.path", path);
+        }
+        span
+    }
+
+    fn record_error<T>(span: &tracing::Span, fail_on_not_found: bool, outcome: &Result<T>) {
+        if let Err(error) = outcome
+            && (fail_on_not_found || !error.is::<NotFound>())
+        {
+            crate::foundation::telemetry::fail(span, error);
+        }
+    }
+
     pub(crate) async fn read_range(&self, path: &str, range: Option<&str>) -> Result<ReadFile> {
-        on_driver!(self, driver => driver.read_range(path, range).await)
-            .map_err(|error| self.failed("read", path, error))
+        let span = self.span("storage.read", "read", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.read_range(path, range), span.clone()).await
+        })
+        .map_err(|error| self.failed("read", path, error));
+        Self::record_error(&span, false, &outcome);
+        if let Ok(file) = &outcome
+            && !span.is_disabled()
+        {
+            span.record("storage.bytes", i64::try_from(file.metadata.size).unwrap_or(i64::MAX));
+        }
+        outcome
     }
 
     async fn write(&self, path: &str, stream: ByteStream) -> Result<()> {
-        on_driver!(self, driver => driver.write(path, stream).await).map_err(|error| self.failed("write", path, error))
+        let span = self.span("storage.write", "write", path);
+        let written = (!span.is_disabled()).then(|| Arc::new(AtomicU64::new(0)));
+        let stream: ByteStream = match &written {
+            Some(counter) => {
+                let counter = Arc::clone(counter);
+                Box::pin(stream.inspect_ok(move |chunk| {
+                    counter.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                }))
+            }
+            None => stream,
+        };
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.write(path, stream), span.clone()).await
+        })
+        .map_err(|error| self.failed("write", path, error));
+        Self::record_error(&span, true, &outcome);
+        if outcome.is_ok()
+            && let Some(counter) = written
+        {
+            span.record(
+                "storage.bytes",
+                i64::try_from(counter.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
+            );
+        }
+        outcome
     }
 
     async fn metadata(&self, path: &str) -> Result<Metadata> {
-        on_driver!(self, driver => driver.metadata(path).await).map_err(|error| self.failed("read", path, error))
+        let span = self.span("storage.metadata", "metadata", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.metadata(path), span.clone()).await
+        })
+        .map_err(|error| self.failed("read", path, error));
+        Self::record_error(&span, false, &outcome);
+        if let Ok(meta) = &outcome
+            && !span.is_disabled()
+        {
+            span.record("storage.bytes", i64::try_from(meta.size).unwrap_or(i64::MAX));
+        }
+        outcome
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
-        on_driver!(self, driver => driver.delete(path).await).map_err(|error| self.failed("delete", path, error))
+        let span = self.span("storage.delete", "delete", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.delete(path), span.clone()).await
+        })
+        .map_err(|error| self.failed("delete", path, error));
+        Self::record_error(&span, false, &outcome);
+        outcome
     }
 
     async fn make_directory(&self, path: &str) -> Result<()> {
-        on_driver!(self, driver => driver.make_directory(path).await)
-            .map_err(|error| self.failed("create", path, error))
+        let span = self.span("storage.make_directory", "make_directory", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.make_directory(path), span.clone()).await
+        })
+        .map_err(|error| self.failed("create", path, error));
+        Self::record_error(&span, true, &outcome);
+        outcome
     }
 
     async fn directory_exists(&self, path: &str) -> Result<bool> {
-        on_driver!(self, driver => driver.directory_exists(path).await)
+        let span = self.span("storage.directory_exists", "directory_exists", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.directory_exists(path), span.clone()).await
+        });
+        Self::record_error(&span, false, &outcome);
+        outcome
     }
 
     async fn delete_directory(&self, path: &str) -> Result<()> {
-        on_driver!(self, driver => driver.delete_directory(path).await)
-            .map_err(|error| self.failed("delete", path, error))
+        let span = self.span("storage.delete_directory", "delete_directory", path);
+        let outcome = on_driver!(self, driver => {
+            tracing::Instrument::instrument(driver.delete_directory(path), span.clone()).await
+        })
+        .map_err(|error| self.failed("delete", path, error));
+        Self::record_error(&span, false, &outcome);
+        outcome
     }
 
     fn list(&self, path: String, recursive: bool, directories: bool) -> EntryStream {
@@ -937,9 +1046,19 @@ impl Store {
     async fn copy_from(&self, source: &Store, path: &str, destination: &str) -> Result<bool> {
         match (source, self) {
             #[cfg(feature = "s3")]
-            (Self::S3(source), Self::S3(target)) => target.copy_from(source, path, destination).await,
+            (Self::S3(source), Self::S3(target)) => {
+                let span = self.span("storage.copy", "copy", destination);
+                let outcome =
+                    tracing::Instrument::instrument(target.copy_from(source, path, destination), span.clone()).await;
+                Self::record_error(&span, true, &outcome);
+                outcome
+            }
             (Self::LaravelCloud(source), Self::LaravelCloud(target)) => {
-                target.copy_from(source, path, destination).await
+                let span = self.span("storage.copy", "copy", destination);
+                let outcome =
+                    tracing::Instrument::instrument(target.copy_from(source, path, destination), span.clone()).await;
+                Self::record_error(&span, true, &outcome);
+                outcome
             }
             _ => Ok(false),
         }

@@ -30,7 +30,23 @@ use std::sync::{Arc, Mutex, Weak};
 use futures_util::FutureExt;
 
 pub(crate) use crate::console::signals::shutdown_signal;
-pub(crate) use laravel_core::foundation::{cloud, shutdown, telemetry};
+pub(crate) use laravel_core::foundation::{cloud, shutdown};
+
+/// Stable `tracing` target names emitted by Laravel's subsystems.
+///
+/// Custom `tracing_subscriber::Layer` implementations registered through
+/// [`ApplicationBuilder::with_logging`] can filter on these targets to observe
+/// requests, database queries, outgoing HTTP calls, cache ops, jobs, scheduled tasks,
+/// mail, storage operations, broadcasts, and Inertia page renders.
+pub mod telemetry {
+    #[allow(unused_imports)]
+    pub(crate) use laravel_core::foundation::telemetry::*;
+    pub use laravel_core::foundation::telemetry::{
+        BROADCAST_TARGET, CACHE_TARGET, COMMAND_TARGET, DB_TARGET, HTTP_CLIENT_TARGET, INERTIA_TARGET, MAIL_TARGET,
+        QUEUE_TARGET, REDIS_TARGET, REQUEST_TARGET, SCHEDULE_TARGET, SMS_TARGET, STORAGE_TARGET, TICK_TARGET,
+        WORKFLOW_TARGET,
+    };
+}
 
 pub(crate) use self::boot::Boot;
 pub use self::inspiring::Inspiring;

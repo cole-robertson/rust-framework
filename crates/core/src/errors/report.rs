@@ -98,15 +98,28 @@ pub struct Reporter {
     statuses: Vec<(Find, StatusCode)>,
     ignored: Vec<Matches>,
     reporters: Vec<Report>,
+    capture_backtraces: bool,
 }
 
 impl Reporter {
-    pub const fn new(statuses: Vec<(Find, StatusCode)>, ignored: Vec<Matches>, reporters: Vec<Report>) -> Self {
+    pub const fn new(
+        statuses: Vec<(Find, StatusCode)>,
+        ignored: Vec<Matches>,
+        reporters: Vec<Report>,
+        capture_backtraces: bool,
+    ) -> Self {
         Self {
             statuses,
             ignored,
             reporters,
+            capture_backtraces,
         }
+    }
+
+    /// Whether new server errors and panics capture an unresolved backtrace outside debug mode.
+    #[must_use]
+    pub const fn capture_backtraces(&self) -> bool {
+        self.capture_backtraces
     }
 
     /// The status the error responds with, and the error whose type gave it, when its type did.
@@ -156,6 +169,7 @@ impl std::fmt::Debug for Reporter {
             .field("statuses", &self.statuses.len())
             .field("ignored", &self.ignored.len())
             .field("reporters", &self.reporters.len())
+            .field("capture_backtraces", &self.capture_backtraces)
             .finish()
     }
 }

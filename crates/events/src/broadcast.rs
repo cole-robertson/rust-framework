@@ -243,21 +243,53 @@ impl Job for Delivery {
 inventory::submit! { crate::queue::__Registration::new::<Delivery>() }
 
 async fn publish(connection: &ConnectionConfig, message: &Message) -> Result<()> {
-    match connection {
-        ConnectionConfig::Reverb(settings) => reverb::publish(settings, message).await,
+    let driver = match connection {
+        ConnectionConfig::Reverb(_) => "reverb",
+        ConnectionConfig::Log => "log",
+        ConnectionConfig::Discard => "discard",
+        _ => "other",
+    };
+    let span = tracing::debug_span!(
+        target: crate::foundation::telemetry::BROADCAST_TARGET,
+        "broadcast",
+        otel.name = "broadcast.publish",
+        otel.kind = "producer",
+        otel.status_code = tracing::field::Empty,
+        broadcast.driver = driver,
+        broadcast.event = tracing::field::Empty,
+        broadcast.channels = i64::try_from(message.channels.len()).unwrap_or(i64::MAX),
+        broadcast.bytes = i64::try_from(message.data.len()).unwrap_or(i64::MAX),
+    );
+    if !span.is_disabled() {
+        span.record("broadcast.event", message.name.as_str());
+    }
+
+    let outcome = match connection {
+        ConnectionConfig::Reverb(settings) => {
+            tracing::Instrument::instrument(reverb::publish(settings, message), span.clone()).await
+        }
         ConnectionConfig::Log => {
-            tracing::info!(
-                event = %message.name,
-                channels = %message.channels.join(", "),
-                payload = %message.data,
-                socket_id = message.socket.as_deref(),
-                "Broadcasting event"
-            );
+            span.in_scope(|| {
+                tracing::info!(
+                    target: crate::foundation::telemetry::BROADCAST_TARGET,
+                    event = %message.name,
+                    channels = %message.channels.join(", "),
+                    payload = %message.data,
+                    socket_id = message.socket.as_deref(),
+                    "Broadcasting event"
+                );
+            });
             Ok(())
         }
         ConnectionConfig::Discard => Ok(()),
         _ => unreachable!("every broadcast connection the configuration defines is handled above"),
+    };
+
+    if let Err(error) = &outcome {
+        crate::foundation::telemetry::fail(&span, error);
     }
+
+    outcome
 }
 
 /// Validate the broadcasting configuration.
