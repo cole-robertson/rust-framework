@@ -10,6 +10,9 @@ use http::StatusCode;
 
 use crate::error::{Error, ErrorInternals as _, Result};
 
+/// This file's path as compiled, for trimming panic-hook capture frames from stack traces.
+pub(crate) const FILE: &str = file!();
+
 thread_local! {
     /// The latest panic on this thread: where it happened, its message, and its backtrace.
     /// Catching a panic hands over its message but not its location or backtrace, which only the
@@ -153,7 +156,7 @@ impl std::error::Error for Panic {}
 pub struct PanicLocation {
     pub file: String,
     pub line: u32,
-    column: u32,
+    pub column: u32,
 }
 
 impl fmt::Display for PanicLocation {

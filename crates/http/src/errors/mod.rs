@@ -64,6 +64,7 @@ pub use self::boundary::ResponseBoundary;
 /// #[status(42)]
 /// struct NotAStatus;
 /// ```
+pub use laravel_core::error::Frame;
 pub use laravel_rust_macros::Status;
 
 pub use self::report::__Status;
@@ -116,6 +117,7 @@ pub struct Errors {
     ignored: Vec<Matches>,
     responders: Vec<Responder>,
     dont_flash: Vec<String>,
+    capture_backtraces: bool,
 }
 
 impl Errors {
@@ -128,6 +130,7 @@ impl Errors {
             ignored: Vec::new(),
             responders: Vec::new(),
             dont_flash: Vec::new(),
+            capture_backtraces: false,
         };
         errors.respond(|mut response, error, _request| {
             if let Some(limited) = error.downcast_ref::<TooManyAttempts>() {
@@ -304,6 +307,23 @@ impl Errors {
         self.responders.push(Arc::new(respond));
         self
     }
+
+    /// Capture unresolved backtraces for server errors (`5xx`) and panics even when `APP_DEBUG` is
+    /// off, so error reporters can inspect structured stack traces with [`Error::frames`].
+    ///
+    /// Expected client errors (`4xx`, such as `abort(404)`) never capture a backtrace, and symbols
+    /// are resolved lazily only when `Error::frames()` is called.
+    ///
+    /// ```
+    /// # use laravel::errors::Errors;
+    /// fn configure(errors: &mut Errors) {
+    ///     errors.capture_backtraces(true);
+    /// }
+    /// ```
+    pub fn capture_backtraces(&mut self, enabled: bool) -> &mut Self {
+        self.capture_backtraces = enabled;
+        self
+    }
 }
 
 impl fmt::Debug for Errors {
@@ -315,6 +335,7 @@ impl fmt::Debug for Errors {
             .field("ignored", &self.ignored.len())
             .field("responders", &self.responders.len())
             .field("dont_flash", &self.dont_flash)
+            .field("capture_backtraces", &self.capture_backtraces)
             .finish_non_exhaustive()
     }
 }
@@ -332,6 +353,7 @@ impl ErrorHandler {
             std::mem::take(&mut errors.statuses),
             std::mem::take(&mut errors.ignored),
             std::mem::take(&mut errors.reporters),
+            errors.capture_backtraces,
         );
 
         Self {
