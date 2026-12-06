@@ -232,28 +232,52 @@ pub fn fail(span: &tracing::Span, failure: &(impl Failure + ?Sized)) {
     let _ = failure;
 }
 
+/// Tracing target for incoming HTTP request spans.
 pub const REQUEST_TARGET: &str = "laravel::request";
 
+/// Tracing target for periodic application tick spans.
 pub const TICK_TARGET: &str = "laravel::tick";
 
+/// Tracing target for console command spans.
 pub const COMMAND_TARGET: &str = "laravel::console";
 
+/// Tracing target for scheduled task spans.
 pub const SCHEDULE_TARGET: &str = "laravel::schedule";
 
+/// Tracing target for queued job execution spans.
 pub const QUEUE_TARGET: &str = "laravel::queue";
 
+/// Tracing target for workflow and workflow step spans.
 pub const WORKFLOW_TARGET: &str = "laravel::workflow";
 
+/// Tracing target for database query and transaction lifecycle spans.
 pub const DB_TARGET: &str = "laravel::db";
 
+/// Tracing target for cache operation spans.
 pub const CACHE_TARGET: &str = "laravel::cache";
 
+/// Tracing target for Redis command spans.
 pub const REDIS_TARGET: &str = "laravel::redis";
 
+/// Tracing target for outgoing HTTP client request spans.
+pub const HTTP_CLIENT_TARGET: &str = "laravel::http::client";
+
+/// Tracing target for mail render and delivery spans.
 pub const MAIL_TARGET: &str = "laravel::mail";
 
+/// Tracing target for SMS delivery spans.
 pub const SMS_TARGET: &str = "laravel::sms";
 
+/// Tracing target for filesystem and object storage operation spans.
+pub const STORAGE_TARGET: &str = "laravel::storage";
+
+/// Tracing target for event broadcasting publish spans.
+pub const BROADCAST_TARGET: &str = "laravel::broadcast";
+
+/// Tracing target for Inertia page render spans.
+pub const INERTIA_TARGET: &str = "laravel::inertia";
+
+/// Tracing target for internal untraced spans suppressed from trace export.
 pub const UNTRACED_TARGET: &str = "laravel::untraced";
 
 #[cfg(feature = "opentelemetry")]

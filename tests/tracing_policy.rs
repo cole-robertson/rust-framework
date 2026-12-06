@@ -42,9 +42,12 @@ const SLACK_VALUE: &str = "PlantedSlackValue";
 const CONTEXT_VALUE: &str = "PlantedContextValue";
 const WEBHOOK_SECRET: &str = "PlantedWebhookSecret";
 const RESPONSE_SECRET: &str = "PlantedResponseSecret";
+const STORAGE_CONTENT: &str = "PlantedStorageContent";
+const BROADCAST_PAYLOAD: &str = "PlantedBroadcastPayload";
+const INERTIA_PROP: &str = "PlantedInertiaProp";
 const SLACK_SECRET: &str = "slack-signing-secret";
 
-const MARKERS: [&str; 15] = [
+const MARKERS: [&str; 18] = [
     ADDRESS,
     PHONE,
     SUBJECT,
@@ -60,6 +63,9 @@ const MARKERS: [&str; 15] = [
     CONTEXT_VALUE,
     WEBHOOK_SECRET,
     RESPONSE_SECRET,
+    STORAGE_CONTENT,
+    BROADCAST_PAYLOAD,
+    INERTIA_PROP,
 ];
 
 /// The fields a framework log line may export, shared with Laravel for Go.
@@ -184,6 +190,26 @@ fn signed_slack_click(value: &serde_json::Value, response_url: Option<&str>) -> 
 
 fn stale_slack_click() -> (String, String, String) {
     signed_slack_click(&json!({ "invoice": SLACK_VALUE }), None)
+}
+
+#[derive(serde::Serialize, laravel::event::Event)]
+#[event(broadcast(public = "orders", name = "policy.broadcast", immediately))]
+struct PolicyBroadcast {
+    secret: String,
+}
+
+#[cfg(feature = "inertia")]
+struct PolicyInertia;
+
+#[cfg(feature = "inertia")]
+impl laravel::inertia::Middleware for PolicyInertia {
+    fn version(&self) -> Option<String> {
+        Some("1".into())
+    }
+
+    fn root_view(&self, page: &laravel::inertia::RootPage<'_>) -> laravel::Result<laravel::view::Html> {
+        Ok(page.body())
+    }
 }
 
 #[derive(Queueable)]
@@ -320,6 +346,18 @@ async fn plant() -> laravel::Result<&'static str> {
 
     laravel::queue::dispatch(Receipt).on_connection("sync").await?;
 
+    let disk = laravel::storage::fake("local")?;
+    disk.put("reports/planted.txt", STORAGE_CONTENT).await?;
+    let _ = disk.get("reports/planted.txt").await?;
+    let _ = disk.size("reports/planted.txt").await?;
+    let _ = disk.get("reports/missing.txt").await;
+    disk.delete("reports/planted.txt").await?;
+
+    laravel::event::dispatch(PolicyBroadcast {
+        secret: BROADCAST_PAYLOAD.into(),
+    })
+    .await?;
+
     Ok("planted")
 }
 
@@ -399,11 +437,24 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
                 .sms
                 .add_sender("telnyx", Telnyx::new("KEY_TEST").from("+15555550100"));
             config.queue.failed = FailedJobs::Discard;
+            config.broadcasting.default = "log".into();
             config.slack.signing_secret = Some(SLACK_SECRET.into());
         })
         .with_routing(|routing, _| {
             routing.routes(|route: &mut Router| {
                 route.get("/plant", plant);
+                #[cfg(feature = "inertia")]
+                route
+                    .get("/inertia-page", || async {
+                        laravel::inertia::render(
+                            "Orders/Show",
+                            laravel::inertia::props! {
+                                "secret" => INERTIA_PROP,
+                                "count" => 42,
+                            },
+                        )
+                    })
+                    .middleware(laravel::inertia::middleware(PolicyInertia));
                 route.post("/charge", charge);
                 route.post("/slack/interactions", laravel::slack::interactions);
                 route.post("/refund", async || {
@@ -423,6 +474,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
     let logs = app.init_logging().expect("the logger installs");
 
     app.get("/plant").await.assert_ok();
+    #[cfg(feature = "inertia")]
+    {
+        app.get("/inertia-page").await.assert_ok();
+        app.get("/inertia-page")
+            .header("x-inertia", "true")
+            .header("x-inertia-version", "1")
+            .header("x-inertia-partial-component", "Orders/Show")
+            .header("x-inertia-partial-data", "secret")
+            .await
+            .assert_ok();
+    }
     app.post("/charge").await.assert_status(500);
     app.post("/refund").await.assert_status(500);
     app.get("/gateway").await.assert_status(502);
@@ -579,7 +641,47 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
             .has("messaging.system", "sync")
             .has("messaging.operation.name", "process")
             .has("messaging.operation.type", "process"),
+        Row::new("storage.write", SpanKind::Client)
+            .has("storage.driver", "local")
+            .has("storage.operation", "write")
+            .has("storage.path", "reports/planted.txt")
+            .has("storage.bytes", STORAGE_CONTENT.len() as i64),
+        Row::new("storage.read", SpanKind::Client)
+            .with("storage.path", "reports/planted.txt")
+            .has("storage.driver", "local")
+            .has("storage.operation", "read")
+            .has("storage.bytes", STORAGE_CONTENT.len() as i64),
+        Row::new("storage.read", SpanKind::Client)
+            .with("storage.path", "reports/missing.txt")
+            .has("storage.driver", "local")
+            .has("storage.operation", "read"),
+        Row::new("storage.metadata", SpanKind::Client)
+            .has("storage.driver", "local")
+            .has("storage.operation", "metadata")
+            .has("storage.path", "reports/planted.txt")
+            .has("storage.bytes", STORAGE_CONTENT.len() as i64),
+        Row::new("storage.delete", SpanKind::Client)
+            .has("storage.driver", "local")
+            .has("storage.operation", "delete")
+            .has("storage.path", "reports/planted.txt"),
+        Row::new("broadcast.publish", SpanKind::Producer)
+            .has("broadcast.driver", "log")
+            .has("broadcast.event", "policy.broadcast")
+            .has("broadcast.channels", 1),
     ];
+    #[cfg(feature = "inertia")]
+    {
+        rows.push(
+            Row::new("Orders/Show", SpanKind::Internal)
+                .with("inertia.partial", false)
+                .has("inertia.component", "Orders/Show"),
+        );
+        rows.push(
+            Row::new("Orders/Show", SpanKind::Internal)
+                .with("inertia.partial", true)
+                .has("inertia.component", "Orders/Show"),
+        );
+    }
     if postgres {
         rows.push(
             Row::new("SELECT", SpanKind::Client)
@@ -650,6 +752,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
                 "{} {:?}: status {:?}, not {:?}",
                 row.name, row.with, span.status, row.status
             ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for attr in &span.attributes {
+            if !seen.insert(attr.key.as_str()) {
+                mismatches.push(format!(
+                    "{} {:?}: exports attribute `{}` more than once",
+                    row.name,
+                    row.with,
+                    attr.key.as_str()
+                ));
+            }
         }
     }
     assert!(

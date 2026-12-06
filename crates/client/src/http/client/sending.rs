@@ -112,7 +112,7 @@ impl Prepared {
         let (method, url) = (&self.head.method, &self.head.url);
         let otel_method = crate::foundation::telemetry::http_method(method.as_str());
         let span = tracing::info_span!(
-            target: "laravel::http::client",
+            target: crate::foundation::telemetry::HTTP_CLIENT_TARGET,
             "http_client",
             method = %method,
             url = %display_url(url, self.redact_url),

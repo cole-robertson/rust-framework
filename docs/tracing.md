@@ -100,17 +100,20 @@ Laravel names each span and attaches attributes following OpenTelemetry's semant
 | Each [Redis](redis.md) command or pipeline | The command name (`GET`) or `PIPELINE` |
 | Each [email](mail.md#tracing-and-logging) rendered and sent | `mail.render` or `mail.send` |
 | Each [SMS](sms.md) sent | `sms.send` |
+| Each [filesystem](filesystem.md) operation | The operation name (`storage.read`, `storage.write`, `storage.delete`, and so on) |
+| Each [broadcast](broadcasting.md) published | `broadcast.publish` |
+| Each [Inertia](inertia.md) page rendered | The page's component name (`Orders/Show`) |
 
-Laravel marks a span as failed when a request returns a `5xx` status, a command exits with an error, a job attempt, scheduled task, tick, background task, workflow run, or workflow step fails, or a database query, cache operation, Redis command, outgoing request, mail send, or SMS send fails.
+Laravel marks a span as failed when a request returns a `5xx` status, a command exits with an error, a job attempt, scheduled task, tick, background task, workflow run, or workflow step fails, or a database query, cache operation, Redis command, outgoing request, mail send, SMS send, storage operation (other than missing files on reads, metadata lookups, or deletes), broadcast, or Inertia render fails.
 
 When your own code fails a span (for example, a handler returning `laravel::Error::msg("the payment gateway timed out")`), the span shows your error's message, so your tracing tool tells you why it failed. When the error came from Laravel, the span shows a short summary instead, because the error's message can quote your users' data. For example, a PostgreSQL error that quotes the value it couldn't cast shows `database error 22P02`, a rejected outgoing request shows `HTTP 404` without the response body, and a Resend rejection shows `Resend rejected the email with HTTP 422` without Resend's message, and a value Laravel couldn't decode or encode as JSON shows `JSON error` without quoting the value. The summary wins even when your code adds context to Laravel's error. Every failed span also records `error.type` (`22P02`, `404`, or `timeout`), so you can group failures in your tracing tool. Your logs and error reports still receive the full error.
 
-Spans never include bound query parameters, Redis command arguments, phone numbers, or email addresses, subjects, and bodies. Laravel replaces every literal in a query's SQL with `?`, so `where email = 'taylor@laravel.com'` is exported as `where email = ?`. An outgoing request's URL keeps its query string's parameter names but replaces their values with `REDACTED`. Requests sent with [`redact_url`](http-client.md#authentication) (including Slack webhooks and interaction replies) keep only the scheme and host.
+Spans never include bound query parameters, Redis command arguments, phone numbers, email addresses, subjects, and bodies, file contents, broadcast payloads, or Inertia prop values. Laravel replaces every literal in a query's SQL with `?`, so `where email = 'taylor@laravel.com'` is exported as `where email = ?`. An outgoing request's URL keeps its query string's parameter names but replaces their values with `REDACTED`. Requests sent with [`redact_url`](http-client.md#authentication) (including Slack webhooks and interaction replies) keep only the scheme and host.
 
 When the HTTP client retries a request, each attempt is a span of its own, and each retry records `http.request.resend_count`. A request that gets a `503` and then succeeds shows as one failed span followed by one successful span.
 
 > [!WARNING]
-> Laravel exports a request's path (like `/reset-password/8f2c...`) and each cache key as written, and it exports the messages you log inside a span as they are. Don't put secrets in paths, cache keys, or your own log messages.
+> Laravel exports a request's path (like `/reset-password/8f2c...`), each cache key, and each storage path as written, and it exports the messages you log inside a span as they are. Don't put secrets in paths, cache keys, storage paths, or your own log messages.
 
 When OpenTelemetry tracing is enabled, JSON log lines also include the active span's `trace_id` and `span_id` so log tools can link directly to the trace.
 
@@ -189,3 +192,5 @@ Application::configure()
 ```
 
 When a custom provider is registered, Laravel uses it instead of the `OTEL_*` exporter and shuts it down cleanly when your application exits. Because Laravel installs the provider before the Tokio runtime starts, exporters that require an active Tokio runtime during initialization (like OTLP over gRPC) will panic.
+
+If you're writing a custom `tracing_subscriber::Layer` instead of exporting over OpenTelemetry, `laravel::foundation::telemetry` exports the target constants for Laravel's built-in spans (`REQUEST_TARGET`, `DB_TARGET`, `HTTP_CLIENT_TARGET`, `CACHE_TARGET`, `STORAGE_TARGET`, `BROADCAST_TARGET`, `INERTIA_TARGET`, and the rest) so your layer can match them without hard-coding target strings.

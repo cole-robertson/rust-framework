@@ -1039,3 +1039,61 @@ async fn a_sent_mails_line_is_in_its_send_span() {
     let sent = lines.find("Mail sent");
     assert_eq!(sent["span"]["otel.name"], "mail.send", "{sent}");
 }
+
+#[derive(serde::Serialize, laravel::event::Event)]
+#[event(broadcast(public = "updates", name = "telemetry.ping", immediately))]
+struct TelemetryPing {
+    seq: u64,
+}
+
+#[tokio::test]
+async fn custom_layers_can_match_spans_with_public_telemetry_targets() {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use laravel::foundation::telemetry;
+    use tracing::Subscriber;
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    struct TargetRecorder(Arc<Mutex<BTreeSet<String>>>);
+
+    impl<S: Subscriber> Layer<S> for TargetRecorder {
+        fn on_new_span(&self, attrs: &tracing::span::Attributes<'_>, _id: &tracing::span::Id, _ctx: Context<'_, S>) {
+            self.0.lock().unwrap().insert(attrs.metadata().target().to_owned());
+        }
+    }
+
+    let targets: Arc<Mutex<BTreeSet<String>>> = Arc::default();
+    let subscriber = tracing_subscriber::registry().with(TargetRecorder(Arc::clone(&targets)));
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.broadcasting.default = "log".into();
+        })
+        .with_routing(|routing, _| {
+            routing.routes(|route: &mut Router| {
+                route.get("/telemetry", || async {
+                    let disk = laravel::storage::fake("local")?;
+                    disk.put("note.txt", "ok").await?;
+                    let _ = disk.get("note.txt").await?;
+                    laravel::event::dispatch(TelemetryPing { seq: 1 }).await?;
+                    Ok::<_, laravel::Error>("ok")
+                });
+            });
+        })
+        .create();
+
+    app.get("/telemetry").await.assert_ok();
+
+    let seen = targets.lock().unwrap();
+    for expected in [
+        telemetry::REQUEST_TARGET,
+        telemetry::STORAGE_TARGET,
+        telemetry::BROADCAST_TARGET,
+    ] {
+        assert!(seen.contains(expected), "missing target `{expected}` in {seen:?}");
+    }
+}
