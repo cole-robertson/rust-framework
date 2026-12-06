@@ -66,6 +66,19 @@ enum QueryOutput {
     Affected(u64),
 }
 
+impl QueryOutput {
+    fn row_count(&self) -> Option<u64> {
+        match self {
+            Self::Rows(rows) | Self::Returning { rows, .. } => Some(rows.len() as u64),
+            Self::Row(row) => Some(u64::from(row.is_some())),
+            Self::ResultSets(sets) => Some(sets.iter().map(|set| set.rows.len() as u64).sum()),
+            Self::Result(result) => Some(result.rows_affected()),
+            Self::Affected(count) => Some(*count),
+            Self::ColumnNames(_) => None,
+        }
+    }
+}
+
 impl QueryOp {
     const fn is_read(&self) -> bool {
         matches!(
@@ -175,6 +188,13 @@ impl Source<'_> {
         match self {
             Self::Connection(connection) => Arc::clone(&connection.entry),
             Self::Transaction { entry, .. } => Arc::clone(entry),
+        }
+    }
+
+    fn in_transaction(&self) -> bool {
+        match self {
+            Self::Connection(connection) => connection.in_transaction(),
+            Self::Transaction { .. } => true,
         }
     }
 
@@ -733,10 +753,19 @@ impl<'c> Query<'c> {
                 QueryState::Ready(ready) => *ready,
                 QueryState::Failed(error) => return Err(error),
             };
-            let span = span(ready.source.entry().driver, ready.sql.as_str());
+            let entry = ready.source.entry();
+            let in_transaction = ready.source.in_transaction();
+            let span = span(entry.driver, entry.name.as_str(), ready.sql.as_str(), in_transaction);
             let outcome = run_query(ready, op).instrument(span.clone()).await;
-            if let Err(error) = &outcome {
-                crate::foundation::telemetry::fail(&span, error);
+            match &outcome {
+                Ok(value) => {
+                    if !span.is_disabled()
+                        && let Some(rows) = value.row_count()
+                    {
+                        span.record("db.row_count", i64::try_from(rows).unwrap_or(i64::MAX));
+                    }
+                }
+                Err(error) => crate::foundation::telemetry::fail(&span, error),
             }
             outcome
         })
@@ -793,7 +822,9 @@ impl<'c> Query<'c> {
         };
 
         let context = crate::context::Context::current();
-        let span = span(ready.source.entry().driver, ready.sql.as_str());
+        let entry = ready.source.entry();
+        let in_transaction = ready.source.in_transaction();
+        let span = span(entry.driver, entry.name.as_str(), ready.sql.as_str(), in_transaction);
         let stream = async_stream::try_stream! {
             let mut ready = ready;
             let (mut info, entry, params) = start(&mut ready, true)?;
@@ -920,6 +951,7 @@ impl<'c> Query<'c> {
         };
 
         let mut stream = Box::pin(stream);
+        let mut row_count = 0u64;
         Box::pin(futures_util::stream::poll_fn(move |cx| {
             let _entered = span.enter();
             let polled = match &context {
@@ -928,8 +960,15 @@ impl<'c> Query<'c> {
                     .sync_scope(|| futures_util::Stream::poll_next(stream.as_mut(), cx)),
                 None => futures_util::Stream::poll_next(stream.as_mut(), cx),
             };
-            if let std::task::Poll::Ready(Some(Err(error))) = &polled {
-                crate::foundation::telemetry::fail(&span, error);
+            match &polled {
+                std::task::Poll::Ready(Some(Ok(_))) => row_count += 1,
+                std::task::Poll::Ready(Some(Err(error))) => crate::foundation::telemetry::fail(&span, error),
+                std::task::Poll::Ready(None) => {
+                    if !span.is_disabled() {
+                        span.record("db.row_count", i64::try_from(row_count).unwrap_or(i64::MAX));
+                    }
+                }
+                std::task::Poll::Pending => {}
             }
             polled
         }))
@@ -1170,7 +1209,7 @@ impl Drop for Declared {
 
 /// The span of one statement: a query, or a transaction's `BEGIN`, `COMMIT`, `ROLLBACK`, or
 /// savepoint command.
-pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
+pub(super) fn span(driver: Driver, connection: &str, sql: &str, in_transaction: bool) -> tracing::Span {
     let system = match driver {
         Driver::Postgres => "postgresql",
         Driver::MariaDb => "mariadb",
@@ -1184,13 +1223,19 @@ pub(super) fn span(driver: Driver, sql: &str) -> tracing::Span {
         otel.kind = "client",
         otel.status_code = tracing::field::Empty,
         db.system.name = system,
+        db.connection.name = tracing::field::Empty,
+        db.in_transaction = in_transaction,
         db.operation.name = tracing::field::Empty,
         db.collection.name = tracing::field::Empty,
         db.query.text = tracing::field::Empty,
+        db.row_count = tracing::field::Empty,
     );
 
     if span.is_disabled() {
         return span;
+    }
+    if !connection.is_empty() {
+        span.record("db.connection.name", connection);
     }
     if let Some(text) = super::sanitize::sanitize(sql, driver) {
         span.record("db.query.text", text.as_str());

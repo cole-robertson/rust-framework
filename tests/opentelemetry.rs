@@ -165,12 +165,25 @@ async fn charge() -> laravel::Result<String> {
         db::query!(tx, r#"update "orders" set "status" = {paid} where "id" = {id}"#)
             .update()
             .await?;
+        tx.scope(async |_| {
+            db::query!(connection, r#"select "status" from "orders" where "id" = {id}"#)
+                .select()
+                .await
+        })
+        .await?;
         let mut savepoint = tx.begin().await?;
         db::query!(savepoint, r#"delete from "orders" where "id" = {id}"#)
             .delete()
             .await?;
         savepoint.commit().await?;
         tx.commit().await?;
+        let mut cursor = db::query!(connection, "select 1 union all select 2").cursor();
+        let mut streamed_rows = 0usize;
+        while let Some(row) = cursor.next().await {
+            row?;
+            streamed_rows += 1;
+        }
+        assert_eq!(streamed_rows, 2);
         let _ = db::query!(connection, "select * from missing_table").select().await;
     }
     laravel::mail::to("taylor@laravel.com")
@@ -444,7 +457,10 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
         assert_eq!(query.status, Status::Unset);
         let attributes = attributes_of(query);
         assert_eq!(attributes["db.system.name"], Value::from("sqlite"));
+        assert_eq!(attributes["db.connection.name"], Value::from("on-demand"));
+        assert_eq!(attributes["db.in_transaction"], Value::from(false));
         assert_eq!(attributes["db.operation.name"], Value::from("SELECT"));
+        assert_eq!(attributes["db.row_count"], Value::I64(1));
         assert!(!attributes.contains_key("db.collection.name"));
         assert_eq!(
             attributes["db.query.text"],
@@ -452,19 +468,52 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
             "literals are replaced"
         );
 
-        for (span_name, operation, table) in [
-            ("CREATE orders", "CREATE", "orders"),
-            ("INSERT orders", "INSERT", "orders"),
-            ("SELECT orders", "SELECT", "orders"),
-            ("UPDATE orders", "UPDATE", "orders"),
-            ("DELETE orders", "DELETE", "orders"),
+        let cursor_span = spans
+            .iter()
+            .find(|span| {
+                span.name == "SELECT"
+                    && attributes_of(span).get("db.query.text") == Some(&Value::from("select ? union all select ?"))
+            })
+            .expect("the cursor SELECT span");
+        assert_eq!(attributes_of(cursor_span)["db.row_count"], Value::I64(2));
+        assert_eq!(attributes_of(cursor_span)["db.in_transaction"], Value::from(false));
+
+        for (span_name, operation, table, in_tx, row_count) in [
+            ("CREATE orders", "CREATE", "orders", false, 0i64),
+            ("INSERT orders", "INSERT", "orders", false, 1),
+            ("UPDATE orders", "UPDATE", "orders", true, 1),
+            ("DELETE orders", "DELETE", "orders", true, 1),
         ] {
             let span = find(&spans, span_name);
             assert_eq!(span.span_kind, SpanKind::Client);
             assert_eq!(span.parent_span_id, request.span_context.span_id());
             let attributes = attributes_of(span);
+            assert_eq!(attributes["db.connection.name"], Value::from("on-demand"));
+            assert_eq!(attributes["db.in_transaction"], Value::from(in_tx));
             assert_eq!(attributes["db.operation.name"], Value::from(operation));
             assert_eq!(attributes["db.collection.name"], Value::from(table));
+            assert_eq!(attributes["db.row_count"], Value::I64(row_count));
+        }
+
+        let order_selects: Vec<_> = spans.iter().filter(|span| span.name == "SELECT orders").collect();
+        assert_eq!(order_selects.len(), 2, "one outside tx and one inside tx.scope()");
+        assert_eq!(attributes_of(order_selects[0])["db.in_transaction"], Value::from(false));
+        assert_eq!(attributes_of(order_selects[1])["db.in_transaction"], Value::from(true));
+        for select in order_selects {
+            assert_eq!(attributes_of(select)["db.row_count"], Value::I64(1));
+            assert_eq!(
+                keys_of(select),
+                [
+                    "db.collection.name",
+                    "db.connection.name",
+                    "db.in_transaction",
+                    "db.operation.name",
+                    "db.query.text",
+                    "db.row_count",
+                    "db.system.name",
+                ],
+                "each db attribute is exported once (including inside tx.scope())"
+            );
         }
 
         // A transaction's steps are spans of their own, in order, under the request...

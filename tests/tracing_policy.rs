@@ -503,19 +503,35 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
             .fails("422", "Telnyx rejected the SMS with HTTP 422"),
         Row::new("INSERT orders", SpanKind::Client)
             .has("db.system.name", "sqlite")
+            .has("db.connection.name", "on-demand")
+            .has("db.in_transaction", false)
             .has("db.operation.name", "INSERT")
             .has("db.collection.name", "orders")
-            .has("db.query.text", r#"insert into "orders" ("status") values (?)"#),
-        Row::new("SELECT orders", SpanKind::Client).has(
-            "db.query.text",
-            r#"select "id" from "orders" where "status" = ? and "id" > ?"#,
-        ),
+            .has("db.query.text", r#"insert into "orders" ("status") values (?)"#)
+            .has("db.row_count", 1),
+        Row::new("INSERT refunds", SpanKind::Client)
+            .has("db.system.name", "sqlite")
+            .has("db.connection.name", "on-demand")
+            .has("db.in_transaction", true)
+            .has("db.operation.name", "INSERT")
+            .has("db.collection.name", "refunds")
+            .has("db.row_count", 1),
+        Row::new("SELECT orders", SpanKind::Client)
+            .has("db.connection.name", "on-demand")
+            .has("db.in_transaction", false)
+            .has(
+                "db.query.text",
+                r#"select "id" from "orders" where "status" = ? and "id" > ?"#,
+            )
+            .has("db.row_count", 0),
         Row::new("SELECT missing", SpanKind::Client)
             .has("db.query.text", r#"select "id" from "missing" where "status" = ?"#)
             .has("db.response.status_code", "1")
             .fails("1", "database error 1"),
         Row::new("BEGIN", SpanKind::Client)
             .has("db.system.name", "sqlite")
+            .has("db.connection.name", "on-demand")
+            .has("db.in_transaction", true)
             .has("db.operation.name", "BEGIN")
             .has("db.query.text", "BEGIN"),
         Row::new("SAVEPOINT", SpanKind::Client)
@@ -650,6 +666,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
                 "{} {:?}: status {:?}, not {:?}",
                 row.name, row.with, span.status, row.status
             ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for attr in &span.attributes {
+            if !seen.insert(attr.key.as_str()) {
+                mismatches.push(format!(
+                    "{} {:?}: exports attribute `{}` more than once",
+                    row.name,
+                    row.with,
+                    attr.key.as_str()
+                ));
+            }
         }
     }
     assert!(
