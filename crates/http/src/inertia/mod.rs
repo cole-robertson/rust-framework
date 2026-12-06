@@ -742,7 +742,7 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                         .expect("InertiaLayer installs Inertia before calling its handler");
                     if let Some(context) = Context::current() {
                         bind(&context, Some(inertia.clone()));
-                        share_head(&inertia, &context, false, Arc::clone(&render_span_for_handler), partial);
+                        share_head(&inertia, &context, false, Arc::clone(&render_span_for_handler));
                     }
 
                     for (key, prop) in shared {
@@ -773,6 +773,9 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                         .unwrap_or_else(PoisonError::into_inner)
                         .take()
                     {
+                        if !span.is_disabled() {
+                            span.record("inertia.partial", partial);
+                        }
                         crate::foundation::telemetry::fail(&span, &error);
                     }
 
@@ -781,7 +784,6 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
                         error,
                         handled.get(),
                         Arc::clone(&render_span_for_failure),
-                        partial,
                     )
                 },
             )
@@ -825,14 +827,14 @@ impl<M: Middleware> crate::http::Middleware for Handle<M> {
 /// the render, because Inertia's client adds the head prop's strings to the document head as
 /// markup. On an error page, which `rescue` renders, the head replaces such a prop instead, so
 /// that the error page still renders.
-fn start_render_span(partial: bool) -> tracing::Span {
+fn start_render_span() -> tracing::Span {
     tracing::debug_span!(
         target: crate::foundation::telemetry::INERTIA_TARGET,
         "inertia",
         otel.name = "inertia",
         otel.status_code = tracing::field::Empty,
         inertia.component = tracing::field::Empty,
-        inertia.partial = partial,
+        inertia.partial = tracing::field::Empty,
         inertia.props_bytes = tracing::field::Empty,
     )
 }
@@ -869,7 +871,6 @@ fn share_head(
     context: &Context,
     rescue: bool,
     render_span: Arc<Mutex<Option<tracing::Span>>>,
-    partial: bool,
 ) {
     let name = context.part::<crate::head::HeadConfig>().inertia_prop_name().to_owned();
 
@@ -877,7 +878,7 @@ fn share_head(
         let replaced = render_span
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .replace(start_render_span(partial));
+            .replace(start_render_span());
         drop(replaced);
 
         if !rescue {
@@ -915,7 +916,6 @@ async fn render_prop_failure<M: Middleware>(
     error: Error,
     request: Option<&Arc<http::request::Parts>>,
     render_span: Arc<Mutex<Option<tracing::Span>>>,
-    partial: bool,
 ) -> axum::response::Response {
     let (Some(context), Some(parts)) = (Context::current(), request) else {
         return error.into_response();
@@ -935,7 +935,7 @@ async fn render_prop_failure<M: Middleware>(
             }
             Err(share_error) => crate::report(share_error),
         }
-        share_head(inertia, &context, true, render_span, partial);
+        share_head(inertia, &context, true, render_span);
     }
 
     context.part::<crate::errors::ErrorHandler>().respond(error, &request)
@@ -1097,7 +1097,7 @@ fn config<T: Middleware>(
         if let Some(span) = guard.as_ref() {
             record_page_span(span, page, partial_component.as_deref());
         } else {
-            let span = start_render_span(partial_component.as_deref() == Some(page.component.as_str()));
+            let span = start_render_span();
             record_page_span(&span, page, partial_component.as_deref());
         }
     });

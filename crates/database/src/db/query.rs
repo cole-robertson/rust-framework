@@ -91,6 +91,13 @@ impl Source<'_> {
         }
     }
 
+    fn in_transaction(&self) -> bool {
+        match self {
+            Self::Connection(connection) => connection.in_transaction(),
+            Self::Transaction { .. } => true,
+        }
+    }
+
     fn resolve(&mut self, sql: &str) -> Result<()> {
         if let Self::Connection(connection) = self
             && let Some(joined) = connection.joined(Some(sql))?
@@ -694,9 +701,9 @@ impl<'c> Query<'c> {
                 QueryState::Failed(error) => return Err(error),
             };
             let entry = ready.source.entry();
-            let in_transaction = matches!(ready.source, Source::Transaction { .. });
+            let in_transaction = ready.source.in_transaction();
             let span = span(entry.driver, entry.name.as_str(), ready.sql.as_str(), in_transaction);
-            let outcome = run_query(ready, access, execute, &span).instrument(span.clone()).await;
+            let outcome = run_query(ready, access, execute).instrument(span.clone()).await;
             match &outcome {
                 Ok(value) => {
                     if !span.is_disabled()
@@ -763,7 +770,7 @@ impl<'c> Query<'c> {
 
         let context = crate::context::Context::current();
         let entry = ready.source.entry();
-        let in_transaction = matches!(ready.source, Source::Transaction { .. });
+        let in_transaction = ready.source.in_transaction();
         let span = span(entry.driver, entry.name.as_str(), ready.sql.as_str(), in_transaction);
         let stream = async_stream::try_stream! {
             let mut ready = ready;
@@ -831,12 +838,6 @@ impl<'c> Query<'c> {
                 Session::Pooled(_) => None,
             };
             let in_tx = session.in_transaction();
-            if in_tx {
-                let current = tracing::Span::current();
-                if !current.is_disabled() {
-                    current.record("db.in_transaction", true);
-                }
-            }
             let (connection, clean, mut state) = match &mut session {
                 Session::Pooled(connection) => {
                     let (conn, clean) = connection.conn_and_clean();
@@ -987,7 +988,6 @@ async fn run_query<T: Send>(
     ) -> BoxFuture<'s, std::result::Result<T, DatabaseError>>
     + Send
     + Sync,
-    span: &tracing::Span,
 ) -> Result<T> {
     let read = matches!(access, Access::Read);
     let (mut info, entry, params) = start(&mut ready, read)?;
@@ -1003,9 +1003,6 @@ async fn run_query<T: Send>(
         .acquire(read, ready.force_write)
         .await
         .map_err(|error| info.locate(error))?;
-    if session.in_transaction() && !span.is_disabled() {
-        span.record("db.in_transaction", true);
-    }
     if matches!(access, Access::Write)
         && let Some(state) = &state
     {

@@ -397,6 +397,8 @@ errors.report_all(|error| {
 });
 ```
 
+By default, Laravel captures full stack traces only when `APP_DEBUG=true`. If an error reporter needs stack traces in production as well, call `errors.capture_backtraces(true)` inside `with_errors`. Laravel captures unresolved backtraces for `5xx` failures and caught panics, skips expected `4xx` client errors, resolves symbols lazily only when `error.frames()` is called, and continues to keep stack traces out of HTTP responses while `APP_DEBUG=false`.
+
 If your error tracker integrates with `tracing`, such as Sentry, you don't need a custom reporter. Laravel logs every failure at the `error` level, so [adding the tracker's tracing layer](logging.md#sentry) captures them automatically.
 
 <a name="ignoring-errors-by-type"></a>
@@ -484,6 +486,7 @@ Inside reporters, responders, and tests, you may inspect a `laravel::Error` with
 | `downcast_ref::<PaymentError>()` | The underlying `PaymentError`, if it is one. |
 | `chain()` | Its context messages, followed by the error and its causes. |
 | `location()` | Where it was created (for example, `src/http/handlers/orders.rs:42:31`). |
+| `frames()` | Structured stack [`Frame`](https://docs.rs/laravel-rust/latest/laravel/errors/struct.Frame.html) values (`function`, `file`, `line`, `column`, `in_app`) when a backtrace was captured, or a single frame from `location()`. |
 
 <a name="testing-errors"></a>
 ## Testing errors

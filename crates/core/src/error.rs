@@ -635,6 +635,38 @@ pub(crate) fn wants_trace() -> bool {
         .is_some_and(|context| context.config().app.debug || context.captures_error_backtraces())
 }
 
+fn framework_roots() -> &'static (Vec<String>, Vec<std::path::PathBuf>) {
+    static ROOTS: std::sync::OnceLock<(Vec<String>, Vec<std::path::PathBuf>)> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let core_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let raw_root = core_manifest
+            .parent()
+            .and_then(std::path::Path::parent)
+            .map(|root| root.to_string_lossy().replace('\\', "/"));
+        let string_prefixes = raw_root
+            .map(|root| {
+                let root = root.trim_end_matches('/');
+                ["src/", "crates/", "macros/"]
+                    .into_iter()
+                    .map(|dir| format!("{root}/{dir}"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let canonical = core_manifest
+            .join("../..")
+            .canonicalize()
+            .ok()
+            .map(|root| {
+                ["src", "crates", "macros"]
+                    .into_iter()
+                    .map(|dir| root.join(dir))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (string_prefixes, canonical)
+    })
+}
+
 fn is_app_source_path(raw: &str) -> bool {
     let normalized = raw.replace('\\', "/");
     if normalized.contains("/registry/src/")
@@ -650,15 +682,15 @@ fn is_app_source_path(raw: &str) -> bool {
         return false;
     }
 
-    // Exclude the framework's own crates when built as a workspace or path dependency.
-    let framework_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .ok();
-    if let Some(root) = framework_root
+    // Exclude the framework's own crates when built as a workspace or path dependency,
+    // both via build-time path strings (containers without source on disk) and canonical paths.
+    let (string_prefixes, canonical_dirs) = framework_roots();
+    if string_prefixes.iter().any(|prefix| normalized.starts_with(prefix)) {
+        return false;
+    }
+    if !canonical_dirs.is_empty()
         && let Ok(path) = std::path::Path::new(raw).canonicalize()
-        && path.starts_with(&root)
-        && (path.starts_with(root.join("src")) || path.starts_with(root.join("crates")))
+        && canonical_dirs.iter().any(|dir| path.starts_with(dir))
     {
         return false;
     }
@@ -1077,6 +1109,30 @@ mod tests {
             ),
             r"laravel-rust-queue-0.1.6\src\queue\database.rs"
         );
+    }
+
+    #[test]
+    fn in_app_classification_excludes_dependencies_stdlib_and_framework_crates() {
+        assert!(is_app_source_path("src/http/handlers/orders.rs"));
+        assert!(is_app_source_path("/app/src/http/handlers/orders.rs"));
+        assert!(is_app_source_path(r"C:\app\src\http\handlers\orders.rs"));
+
+        assert!(!is_app_source_path(
+            "/home/taylor/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.0.0/src/task.rs"
+        ));
+        assert!(!is_app_source_path(
+            r"C:\Users\taylor\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\laravel-rust-0.2.0\src\lib.rs"
+        ));
+        assert!(!is_app_source_path(
+            "/home/taylor/.cargo/git/checkouts/rust-framework-abc/1234/crates/core/src/error.rs"
+        ));
+        assert!(!is_app_source_path("/rustc/abc123/library/core/src/panicking.rs"));
+        assert!(!is_app_source_path("/app/vendor/foo/src/lib.rs"));
+        assert!(!is_app_source_path("target/debug/build/app/out/generated.rs"));
+        assert!(!is_app_source_path(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/error.rs"
+        )));
     }
 
     #[test]

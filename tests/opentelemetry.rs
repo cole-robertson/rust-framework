@@ -165,6 +165,12 @@ async fn charge() -> laravel::Result<String> {
         db::query!(tx, r#"update "orders" set "status" = {paid} where "id" = {id}"#)
             .update()
             .await?;
+        tx.scope(async |_| {
+            db::query!(connection, r#"select "status" from "orders" where "id" = {id}"#)
+                .select()
+                .await
+        })
+        .await?;
         let mut savepoint = tx.begin().await?;
         db::query!(savepoint, r#"delete from "orders" where "id" = {id}"#)
             .delete()
@@ -475,7 +481,6 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
         for (span_name, operation, table, in_tx, row_count) in [
             ("CREATE orders", "CREATE", "orders", false, 0i64),
             ("INSERT orders", "INSERT", "orders", false, 1),
-            ("SELECT orders", "SELECT", "orders", false, 1),
             ("UPDATE orders", "UPDATE", "orders", true, 1),
             ("DELETE orders", "DELETE", "orders", true, 1),
         ] {
@@ -488,6 +493,27 @@ async fn traces_continue_across_services_and_are_exported_as_the_logger_stops() 
             assert_eq!(attributes["db.operation.name"], Value::from(operation));
             assert_eq!(attributes["db.collection.name"], Value::from(table));
             assert_eq!(attributes["db.row_count"], Value::I64(row_count));
+        }
+
+        let order_selects: Vec<_> = spans.iter().filter(|span| span.name == "SELECT orders").collect();
+        assert_eq!(order_selects.len(), 2, "one outside tx and one inside tx.scope()");
+        assert_eq!(attributes_of(order_selects[0])["db.in_transaction"], Value::from(false));
+        assert_eq!(attributes_of(order_selects[1])["db.in_transaction"], Value::from(true));
+        for select in order_selects {
+            assert_eq!(attributes_of(select)["db.row_count"], Value::I64(1));
+            assert_eq!(
+                keys_of(select),
+                [
+                    "db.collection.name",
+                    "db.connection.name",
+                    "db.in_transaction",
+                    "db.operation.name",
+                    "db.query.text",
+                    "db.row_count",
+                    "db.system.name",
+                ],
+                "each db attribute is exported once (including inside tx.scope())"
+            );
         }
 
         // A transaction's steps are spans of their own, in order, under the request...

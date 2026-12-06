@@ -769,6 +769,17 @@ async fn exported_spans_hold_no_planted_values_and_match_their_conventions() {
                 row.name, row.with, span.status, row.status
             ));
         }
+        let mut seen = std::collections::BTreeSet::new();
+        for attr in &span.attributes {
+            if !seen.insert(attr.key.as_str()) {
+                mismatches.push(format!(
+                    "{} {:?}: exports attribute `{}` more than once",
+                    row.name,
+                    row.with,
+                    attr.key.as_str()
+                ));
+            }
+        }
     }
     assert!(
         leaks.is_empty() && mismatches.is_empty(),

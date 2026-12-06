@@ -931,12 +931,22 @@ impl Store {
         })
         .map_err(|error| self.failed("read", path, error));
         Self::record_error(&span, false, &outcome);
-        if let Ok(file) = &outcome
-            && !span.is_disabled()
-        {
-            span.record("storage.bytes", i64::try_from(file.metadata.size).unwrap_or(i64::MAX));
+        match outcome {
+            Ok(mut file) if !span.is_disabled() => {
+                span.record("storage.bytes", i64::try_from(file.metadata.size).unwrap_or(i64::MAX));
+                let mut stream = file.stream;
+                file.stream = Box::pin(futures_util::stream::poll_fn(move |cx| {
+                    let _entered = span.enter();
+                    let polled = Pin::as_mut(&mut stream).poll_next(cx);
+                    if let std::task::Poll::Ready(Some(Err(error))) = &polled {
+                        crate::foundation::telemetry::fail(&span, error);
+                    }
+                    polled
+                }));
+                Ok(file)
+            }
+            outcome => outcome,
         }
-        outcome
     }
 
     async fn write(&self, path: &str, stream: ByteStream) -> Result<()> {
