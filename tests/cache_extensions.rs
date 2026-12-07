@@ -449,6 +449,48 @@ async fn memoized_reads_reach_the_store_once_per_scope() -> laravel::Result<()> 
 }
 
 #[tokio::test]
+async fn memoized_reads_are_isolated_across_forked_contexts() -> laravel::Result<()> {
+    let (app, stub) = memo_app();
+    app.scope(async || cache::put("user", "Taylor", MINUTE).await).await?;
+
+    app.scope(async || {
+        let parent = laravel::context::Context::current().expect("in scope");
+        assert_eq!(cache::memo()?.get::<String>("user").await?.as_deref(), Some("Taylor"));
+
+        let first = parent.fork();
+        let second = parent.fork();
+
+        first
+            .scope(async {
+                let memo = cache::memo()?;
+                assert_eq!(memo.get::<String>("user").await?.as_deref(), Some("Taylor"));
+                assert_eq!(memo.get::<String>("user").await?.as_deref(), Some("Taylor"));
+
+                // Writing in a sibling fork doesn't leak into or clear this fork's memo...
+                second
+                    .scope(async {
+                        cache::put("user", "Abigail", MINUTE).await?;
+                        assert_eq!(cache::memo()?.get::<String>("user").await?.as_deref(), Some("Abigail"));
+                        Ok::<_, laravel::Error>(())
+                    })
+                    .await?;
+
+                assert_eq!(memo.get::<String>("user").await?.as_deref(), Some("Taylor"));
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+
+        // Parent still holds its own memoized value...
+        assert_eq!(cache::memo()?.get::<String>("user").await?.as_deref(), Some("Taylor"));
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(stub.reads().len(), 3, "parent and each fork read the store once");
+    Ok(())
+}
+
+#[tokio::test]
 async fn writes_through_any_repository_forget_memoized_values() -> laravel::Result<()> {
     let (app, stub) = memo_app();
 

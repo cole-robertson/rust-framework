@@ -15,7 +15,8 @@
 //!
 //! A task spawned with `tokio::spawn` has no context, so helpers in it panic.
 //! Spawn it with [`task::spawn`](crate::task::spawn), or wrap its future in
-//! [`Context::scope`].
+//! [`Context::scope`]. To isolate memos and context values while keeping the
+//! current application and request, fork the context with [`Context::fork`].
 //!
 //! See the [context guide](https://github.com/laravel/rust-framework/blob/0.x/docs/context.md).
 

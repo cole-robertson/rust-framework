@@ -42,6 +42,7 @@ tokio::task_local! {
 /// [`Context::current`] and wrap the task's future with [`Context::scope`].
 ///
 /// Clones share one context, including its memoized values and the values you [`add`].
+/// Use [`Context::fork`] for an isolated scope that keeps the same application and request.
 #[derive(Clone)]
 pub struct Context {
     state: Arc<State>,
@@ -57,7 +58,7 @@ static EMPTY_VALUES: LazyLock<Arc<Values>> = LazyLock::new(Arc::default);
 struct State {
     app: Arc<App>,
     cold: OnceLock<Box<ColdState>>,
-    request: Option<RequestState>,
+    request: Option<Arc<RequestState>>,
 }
 
 #[derive(Default)]
@@ -491,6 +492,57 @@ impl Context {
         CURRENT.scope(self, future)
     }
 
+    /// Returns a new context for the same application and request, with its own memoized values
+    /// and a copy of the values added with [`add`] and [`add_hidden`].
+    ///
+    /// Unlike cloning a `Context`, changes made inside the forked context don't affect the parent
+    /// or other forks: [`once`](crate::once()), [`once_for`], and
+    /// `laravel::cache::memo` start empty, and [`add`] or [`forget`] only updates the fork. The
+    /// current request is still shared, so sessions, cookies, URLs, and error reporting keep
+    /// working.
+    ///
+    /// ```no_run
+    /// use laravel::context::Context;
+    ///
+    /// # async fn example() {
+    /// let fork = Context::current().expect("handling a request").fork();
+    ///
+    /// fork.scope(async {
+    ///     laravel::context::add("tenant", "acme");
+    ///     // `once` and `cache::memo` run fresh here without leaking to the parent...
+    /// })
+    /// .await;
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn fork(&self) -> Self {
+        let cold = OnceLock::new();
+
+        if let Some(parent) = self.state.cold.get() {
+            let values = Arc::clone(&parent.values.lock().unwrap_or_else(PoisonError::into_inner));
+
+            if !values.logged.is_empty() || !values.hidden.is_empty() {
+                let _ = cold.set(Box::new(ColdState {
+                    values: Mutex::new(values),
+                    ..ColdState::default()
+                }));
+            }
+        }
+
+        Self {
+            state: Arc::new(State {
+                app: Arc::clone(&self.state.app),
+                cold,
+                request: self.state.request.clone(),
+            }),
+            building: None,
+            #[cfg(feature = "database")]
+            transaction: self.transaction.clone(),
+            #[cfg(feature = "database")]
+            database_defaults: self.database_defaults.clone(),
+        }
+    }
+
     /// Returns whether this context belongs to an HTTP request, rather than to a command, a job, or
     /// [`Application::scope`](crate::Application::scope).
     #[must_use]
@@ -640,7 +692,7 @@ impl Internals for Context {
             state: Arc::new(State {
                 app,
                 cold: OnceLock::new(),
-                request,
+                request: request.map(Arc::new),
             }),
             building: None,
             #[cfg(feature = "database")]
@@ -719,8 +771,11 @@ impl Internals for Context {
         let reported = self.state.app.reporter.report(&error);
 
         if reported
-            && let Some(RecordReports(reports)) =
-                self.state.request.as_ref().and_then(|request| request.reports.as_ref())
+            && let Some(RecordReports(reports)) = self
+                .state
+                .request
+                .as_deref()
+                .and_then(|request| request.reports.as_ref())
         {
             reports
                 .lock()
@@ -759,13 +814,13 @@ impl Internals for Context {
     }
 
     fn request(&self) -> Option<&RequestState> {
-        self.state.request.as_ref()
+        self.state.request.as_deref()
     }
 
     fn origin(&self) -> &str {
         self.state
             .request
-            .as_ref()
+            .as_deref()
             .map_or(&self.state.app.config.app.url, RequestState::origin)
     }
 
@@ -842,5 +897,45 @@ impl fmt::Debug for Context {
             .field("origin", &self.origin())
             .field("referer", &self.request().and_then(RequestState::referer))
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_keeps_cold_state_lazy_when_parent_has_no_values() {
+        let parent = Context::new(App::empty(), None);
+        assert!(parent.fork().state.cold.get().is_none());
+
+        // Even after initializing the parent's cold state for a local, a fork with no values stays lazy.
+        let _ = parent.local::<AtomicBool>();
+        assert!(parent.state.cold.get().is_some());
+        assert!(parent.fork().state.cold.get().is_none());
+    }
+
+    #[test]
+    fn fork_shares_request_and_isolates_locals_and_routing() {
+        let request = http::Request::builder()
+            .uri("/dashboard")
+            .body(())
+            .expect("valid request");
+        let state = RequestState::new(&request, LazyOrigin::from_static_host("https", "acme.example.com"));
+        let parent = Context::new(App::empty(), Some(state));
+        let parent_local = parent.local::<AtomicBool>();
+        #[cfg(feature = "database")]
+        let parent_routing = parent.database_routing(1);
+
+        let fork = parent.fork();
+
+        assert!(fork.is_request());
+        assert!(Arc::ptr_eq(
+            parent.state.request.as_ref().expect("parent has request"),
+            fork.state.request.as_ref().expect("fork shares request"),
+        ));
+        assert!(!Arc::ptr_eq(&parent_local, &fork.local::<AtomicBool>()));
+        #[cfg(feature = "database")]
+        assert!(!Arc::ptr_eq(&parent_routing, &fork.database_routing(1)));
     }
 }
