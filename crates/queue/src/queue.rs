@@ -499,7 +499,7 @@ impl QueueManager {
         let driver = driver.unwrap_or_else(|| {
             let factory = self
                 .drivers
-                .0
+                .drivers
                 .get(&config.driver().to_ascii_lowercase())
                 .cloned()
                 .unwrap_or_else(|| Arc::new(|services, definition| Box::pin(built_in(services, definition))));
@@ -525,6 +525,10 @@ impl QueueManager {
                 ConnectionConfig::Cloud(cloud) => Some(cloud),
                 _ => None,
             })
+    }
+
+    pub(crate) fn around(&self) -> &[middleware::Around] {
+        &self.drivers.around
     }
 
     fn created(&self) -> MutexGuard<'_, HashMap<String, Arc<LazyConnection>>> {

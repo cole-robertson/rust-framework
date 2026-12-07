@@ -1,7 +1,9 @@
 use super::QueueManagerInternals as _;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::Instrument;
@@ -11,6 +13,7 @@ use super::batch::{self, BatchChanges, BatchId, Ended};
 use super::chain::{Chain, EncodedJob};
 use super::fake::Dispatched;
 use super::job::__Registration;
+use super::middleware::Around;
 use super::queueable::{MissingModels, Undecodable};
 use super::{Attempt, JobId};
 use crate::context::{Context, Internals, Values};
@@ -146,11 +149,27 @@ impl Payload {
                 return Ran::ended(Outcome::Debounced);
             }
             let attempt = Arc::new(Attempt::new(self, registered.name(), place));
-            let handle = match panic::catch(registered.run(self.data.clone(), Arc::clone(&attempt))).await {
-                Ok(handle) => handle,
-                Err(error) => return Ran::ended(unrestorable(registered, error)),
+            let manager = super::QueueManager::of(Context::expect("a queued job").services());
+            let around = manager.around();
+            let (result, restored) = if around.is_empty() {
+                let handle = match panic::catch(registered.run(self.data.clone(), Arc::clone(&attempt))).await {
+                    Ok(handle) => handle,
+                    Err(error) => return Ran::ended(unrestorable(registered, error)),
+                };
+                (panic::catch(handle).await, true)
+            } else {
+                let restored = Arc::new(AtomicBool::new(false));
+                let data = self.data.clone();
+                let inner_attempt = Arc::clone(&attempt);
+                let inner_restored = Arc::clone(&restored);
+                let inner: BoxFuture<'static, Result<()>> = Box::pin(async move {
+                    let handle = panic::catch(registered.run(data, inner_attempt)).await?;
+                    inner_restored.store(true, Ordering::Release);
+                    panic::catch(handle).await
+                });
+                let result = Around::run(around, Arc::clone(&attempt), inner).await;
+                (result, restored.load(Ordering::Acquire))
             };
-            let result = panic::catch(handle).await;
             let Effects {
                 requested,
                 chain: jobs,
@@ -165,6 +184,7 @@ impl Payload {
 
             let outcome = match (requested, result) {
                 (Some(Requested::Fail(error)), _) => Outcome::Failed { error, retry: false },
+                (None, Err(error)) if !restored && is_unrestorable(&error) => unrestorable(registered, error),
                 (_, Err(error)) => Outcome::Failed { error, retry: true },
                 (Some(Requested::Settle(error)), Ok(())) => Outcome::Settled(error),
                 (Some(Requested::Release(delay)), Ok(())) => Outcome::Released(delay),
@@ -306,15 +326,36 @@ impl Payload {
         };
 
         self.in_context_with(values, async {
-            let attempt = Attempt::new(self, registered.name(), place);
+            let context = Context::expect("a failed job's hook");
+            let manager = super::QueueManager::of(context.services());
+            let around = manager.around();
+            let attempt = Arc::new(Attempt::new(self, registered.name(), place));
             // A job that couldn't be restored to run has already reported why...
-            let failed = match panic::catch(registered.failed(self.data.clone(), error, &attempt)).await {
-                Ok(failed) => panic::catch(failed).await,
-                Err(_) if is_unrestorable(error) => Ok(()),
-                Err(restoring) => Err(restoring),
+            let failed = if around.is_empty() {
+                match panic::catch(registered.failed(self.data.clone(), error, &attempt)).await {
+                    Ok(failed) => panic::catch(failed).await,
+                    Err(_) if is_unrestorable(error) => Ok(()),
+                    Err(restoring) => Err(restoring),
+                }
+            } else {
+                let data = self.data.clone();
+                let error = error.clone();
+                let inner_attempt = Arc::clone(&attempt);
+                Around::run(
+                    around,
+                    attempt,
+                    Box::pin(async move {
+                        match panic::catch(registered.failed(data, &error, &inner_attempt)).await {
+                            Ok(failed) => panic::catch(failed).await,
+                            Err(_) if is_unrestorable(&error) => Ok(()),
+                            Err(restoring) => Err(restoring),
+                        }
+                    }),
+                )
+                .await
             };
             if let Err(error) = failed {
-                Context::expect("a failed job's hook").report(error);
+                context.report(error);
             }
         })
         .await;

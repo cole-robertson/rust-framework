@@ -821,3 +821,286 @@ async fn a_callback_whose_row_is_gone_is_skipped_unless_it_asks_to_fail() {
         "{reported:?}"
     );
 }
+
+#[laravel::queue::middleware]
+async fn use_tenant_connection(next: laravel::queue::Next) -> laravel::Result<()> {
+    if let Some(connection) = laravel::context::get::<String>("tenant_connection") {
+        db::using_connection(connection, next.run()).await
+    } else {
+        next.run().await
+    }
+}
+
+#[derive(Queueable)]
+struct TenantInspect {
+    user: User,
+    fail: bool,
+}
+
+#[job(name = "models.tenant_inspect", tries = 1)]
+impl TenantInspect {
+    async fn handle(mut self, records: Inject<Records>) -> laravel::Result<()> {
+        let queried = User::find_or_fail(self.user.id).await?;
+        records.push(format!("handle restored={} queried={}", self.user.name, queried.name));
+        if self.fail {
+            update!(self.user {
+                name: "Renamed Tenant"
+            })
+            .quietly()
+            .await?;
+            return Err(laravel::abort_with(500, "tenant job broke"));
+        }
+
+        Ok(())
+    }
+
+    async fn failed(self, error: &laravel::Error, records: Inject<Records>) -> laravel::Result<()> {
+        let queried = User::find_or_fail(self.user.id).await?;
+        records.push(format!(
+            "failed restored={} queried={} error={error}",
+            self.user.name, queried.name
+        ));
+
+        Ok(())
+    }
+}
+
+async fn tenant_application(name: &str) -> (TempDir, Application) {
+    let directory = TempDir::new(name);
+    let primary_url = format!("sqlite://{}?mode=rwc", directory.join("primary.sqlite").display());
+    let tenant_url = format!("sqlite://{}?mode=rwc", directory.join("tenant.sqlite").display());
+    let reported = Reported::default();
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(move |config, _| {
+            config.queue.default = "database".into();
+            config.database.default = "primary".into();
+            config
+                .database
+                .connections
+                .insert("primary".into(), ConnectionConfig::new(primary_url));
+            config
+                .database
+                .connections
+                .insert("tenant".into(), ConnectionConfig::new(tenant_url));
+        })
+        .with_services({
+            let reported = reported.clone();
+            move |app| {
+                app.instance(Records::default());
+                app.instance(reported);
+                app.instance(Processed::default());
+                app.queue().around(use_tenant_connection);
+            }
+        })
+        .with_errors(move |errors, _| {
+            errors.report_all(move |error| reported.0.lock().unwrap().push(error.to_string()));
+        })
+        .with_events(|events, _| {
+            events.listen(|event: Event<JobProcessed>, processed: Inject<Processed>| async move {
+                let line = format!("{} {}", event.job.name, event.outcome);
+                processed.0.lock().unwrap().push(line);
+            });
+        })
+        .create();
+
+    app.scope(async || {
+        let primary = db::connection("primary")?;
+        primary.query(create_table(primary.driver())).statement().await?;
+        primary.query(create_failed_table(primary.driver())).statement().await?;
+
+        for name in ["primary", "tenant"] {
+            let connection = db::connection(name)?;
+            for table in [
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)",
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)",
+            ] {
+                connection.query(db::AssertSqlSafe(table)).statement().await?;
+            }
+        }
+
+        // Seed distinct rows with matching IDs on both connections to prove which one is queried.
+        let central = create!(User {
+            name: "Central",
+            email: "central@example.com"
+        })
+        .quietly()
+        .await?;
+        create!(Post {
+            user_id: central.id,
+            title: "Central Post"
+        })
+        .quietly()
+        .await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    (directory, app)
+}
+
+#[tokio::test]
+async fn global_middleware_wraps_model_restoration_handle_and_failed_on_a_tenant_connection() {
+    let (_directory, app) = tenant_application("queue-models-tenant-around").await;
+    let tenant_user = app
+        .scope(async || {
+            db::using_connection("tenant", async {
+                create!(User {
+                    name: "Tenant Taylor",
+                    email: "taylor@tenant.test"
+                })
+                .quietly()
+                .await
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+    app.scope(async || {
+        laravel::context::add("tenant_connection", "tenant");
+        TenantInspect {
+            user: tenant_user.clone(),
+            fail: false,
+        }
+        .dispatch()
+        .await?;
+        TenantInspect {
+            user: tenant_user.clone(),
+            fail: true,
+        }
+        .dispatch()
+        .await
+    })
+    .await
+    .unwrap();
+
+    work(&app).await.assert_successful();
+
+    assert_eq!(
+        records(&app).await,
+        [
+            "handle restored=Tenant Taylor queried=Tenant Taylor",
+            "handle restored=Tenant Taylor queried=Tenant Taylor",
+            "failed restored=Renamed Tenant queried=Renamed Tenant error=tenant job broke",
+        ]
+    );
+    let errors = failed_errors(&app).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("tenant job broke"), "{errors:?}");
+
+    // The primary database row was never touched by the tenant job.
+    let central_name = app
+        .scope(async || Ok::<_, laravel::Error>(User::find_or_fail(1).await?.name))
+        .await
+        .unwrap();
+    assert_eq!(central_name, "Central");
+
+    // `dispatch_sync` runs through the same global middleware for both handle and failed.
+    app.resolve::<Records>().await.clear();
+    let sync_error = app
+        .scope(async || {
+            laravel::context::add("tenant_connection", "tenant");
+            TenantInspect {
+                user: tenant_user,
+                fail: true,
+            }
+            .dispatch_sync()
+            .await
+        })
+        .await
+        .unwrap_err();
+    assert!(sync_error.to_string().contains("tenant job broke"), "{sync_error}");
+    assert_eq!(
+        records(&app).await,
+        [
+            "handle restored=Renamed Tenant queried=Renamed Tenant",
+            "failed restored=Renamed Tenant queried=Renamed Tenant error=tenant job broke",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn missing_models_inside_global_middleware_still_deletes_or_fails_without_retrying() {
+    let (_directory, app) = tenant_application("queue-models-tenant-missing").await;
+    let (tenant_user, tenant_post) = app
+        .scope(async || {
+            db::using_connection("tenant", async {
+                let user = create!(User {
+                    name: "Tenant Taylor",
+                    email: "taylor@tenant.test"
+                })
+                .quietly()
+                .await?;
+                let post = create!(Post {
+                    user_id: user.id,
+                    title: "Tenant Post"
+                })
+                .quietly()
+                .await?;
+                Ok::<_, laravel::Error>((user, post))
+            })
+            .await
+        })
+        .await
+        .unwrap();
+
+    app.scope(async || {
+        laravel::context::add("tenant_connection", "tenant");
+        Forget {
+            post: Some(tenant_post),
+            posts: Vec::new(),
+        }
+        .dispatch()
+        .await?;
+        SendDigest {
+            user: tenant_user,
+            editor: None,
+            reviewer: None,
+            posts: Vec::new(),
+            note: "tenant".into(),
+        }
+        .dispatch()
+        .await
+    })
+    .await
+    .unwrap();
+
+    // Delete rows only on the tenant database; primary still has id 1 in both tables.
+    app.scope(async || {
+        let tenant = db::connection("tenant")?;
+        tenant.query("DELETE FROM posts").statement().await?;
+        tenant.query("DELETE FROM users").statement().await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    work(&app).await.assert_successful();
+
+    assert_eq!(
+        records(&app).await,
+        Vec::<String>::new(),
+        "neither `handle` nor `failed` runs when tenant models are gone"
+    );
+    assert_eq!(
+        queued(&app).await,
+        Vec::<Value>::new(),
+        "`SendDigest` isn't retried despite `tries = 3`"
+    );
+    assert_eq!(
+        processed(&app).await,
+        ["models.forget missing models", "models.digest failed"]
+    );
+    let errors = failed_errors(&app).await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("no `User` has the key `1` any more"), "{errors:?}");
+    let reported = reported(&app).await;
+    assert_eq!(
+        reported.len(),
+        1,
+        "missing models during `failed` hook restoration aren't reported twice: {reported:?}"
+    );
+}

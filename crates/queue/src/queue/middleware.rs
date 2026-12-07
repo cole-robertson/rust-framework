@@ -38,9 +38,11 @@ use crate::errors::panic;
 /// ```
 ///
 /// A middleware that skips `handle` without releasing, deleting, or failing the job lets the
-/// attempt succeed. The job's `timeout` covers its middleware and `handle` together, and
-/// middleware don't wrap the job's `failed` hook. A job's middleware are part of its type, so a
-/// change to them also applies to jobs that are already queued.
+/// attempt succeed. The job's `timeout` covers its middleware and `handle` together. A job's own
+/// middleware runs after the job is restored and doesn't wrap its `failed` hook; register
+/// middleware with [`Drivers::around`](super::Drivers::around) to wrap every job's restoration,
+/// `handle`, and `failed` hook. A job's middleware are part of its type, so a change to them also
+/// applies to jobs that are already queued.
 ///
 /// Most middleware are shorter to write as an async function marked with
 /// [`#[middleware]`](macro@super::middleware). That function's parameters after `next` become
@@ -128,6 +130,44 @@ trait Erased: Send {
 impl<M: Middleware> Erased for M {
     fn handle(self: Box<Self>, attempt: Arc<Attempt>, next: Next) -> BoxFuture<'static, Result<()>> {
         Box::pin(async move { Middleware::handle(*self, &attempt, next).await })
+    }
+}
+
+type AroundHandler = Arc<dyn Fn(Arc<Attempt>, Next) -> BoxFuture<'static, Result<()>> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) struct Around {
+    name: &'static str,
+    run: AroundHandler,
+}
+
+impl Around {
+    pub(crate) fn new<M: Middleware + Clone + Sync + 'static>(middleware: M) -> Self {
+        let middleware = Arc::new(middleware);
+        Self {
+            name: type_name::<M>(),
+            run: Arc::new(move |attempt, next| {
+                let middleware = Arc::clone(&middleware);
+                Box::pin(async move { Middleware::handle(M::clone(&middleware), &attempt, next).await })
+            }),
+        }
+    }
+
+    pub(crate) const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub(crate) async fn run(
+        wrappers: &[Self],
+        attempt: Arc<Attempt>,
+        inner: BoxFuture<'static, Result<()>>,
+    ) -> Result<()> {
+        let mut next = Next(inner);
+        for wrapper in wrappers.iter().rev() {
+            next = Next((wrapper.run)(Arc::clone(&attempt), next));
+        }
+
+        next.run().await
     }
 }
 

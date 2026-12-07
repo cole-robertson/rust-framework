@@ -8,6 +8,7 @@ use futures_util::future::BoxFuture;
 use jiff::Timestamp;
 use tokio::sync::watch;
 
+use super::middleware::{Around, Middleware};
 use crate::config::DriverSettings;
 use crate::config::queue::{ConnectionConfig, CustomConnection};
 use crate::container::{Bindings, Container};
@@ -420,7 +421,10 @@ impl<J: ReservedJob> ErasedJob for J {
 pub(crate) type Factory =
     Arc<dyn Fn(Container, ConnectionDefinition) -> BoxFuture<'static, Result<Arc<dyn ErasedDriver>>> + Send + Sync>;
 
-pub struct Factories(pub(super) HashMap<String, Factory>);
+pub struct Factories {
+    pub(super) drivers: HashMap<String, Factory>,
+    pub(super) around: Vec<Around>,
+}
 
 impl fmt::Debug for Factories {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -428,7 +432,7 @@ impl fmt::Debug for Factories {
     }
 }
 
-/// Queue driver factories, configured before the application boots.
+/// Queue driver factories and global job middleware, configured before the application boots.
 ///
 /// A connection configured with [`ConnectionConfig::custom`] names its driver. The driver's
 /// factory creates the connection's driver the first time a job is pushed to the connection or a
@@ -475,13 +479,18 @@ impl fmt::Debug for Factories {
 #[derive(Default)]
 pub struct Drivers {
     factories: HashMap<String, Factory>,
+    around: Vec<Around>,
 }
 
 impl fmt::Debug for Drivers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut names: Vec<_> = self.factories.keys().collect();
         names.sort();
-        f.debug_struct("Drivers").field("drivers", &names).finish()
+        let around: Vec<_> = self.around.iter().map(Around::name).collect();
+        f.debug_struct("Drivers")
+            .field("drivers", &names)
+            .field("around", &around)
+            .finish()
     }
 }
 
@@ -510,6 +519,41 @@ impl Drivers {
         );
         self
     }
+
+    /// Register job middleware that wraps every queued job, and return `self` for more
+    /// registrations.
+    ///
+    /// Middleware registered here run in registration order (first registered outermost), after
+    /// the job's dispatched context values are restored and before the job's models are read from
+    /// the database. Each middleware wraps model restoration, the job's own middleware, and
+    /// `handle`, and also wraps model restoration and the job's `failed` hook when a job fails for
+    /// good.
+    ///
+    /// ```
+    /// use laravel::Application;
+    /// use laravel::queue::{Attempt, Middleware, Next};
+    ///
+    /// #[derive(Clone)]
+    /// struct TraceJobs;
+    ///
+    /// impl Middleware for TraceJobs {
+    ///     async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+    ///         let _name = attempt.name();
+    ///         next.run().await
+    ///     }
+    /// }
+    ///
+    /// Application::configure().with_services(|app| {
+    ///     app.queue().around(TraceJobs);
+    /// });
+    /// ```
+    ///
+    /// Parameterless [`#[middleware]`](macro@super::middleware) functions implement `Clone` and
+    /// `Sync`, so they can be passed directly.
+    pub fn around<M: Middleware + Clone + Sync + 'static>(&mut self, middleware: M) -> &mut Self {
+        self.around.push(Around::new(middleware));
+        self
+    }
 }
 
 /// Framework-only helpers on [`Drivers`].
@@ -535,7 +579,10 @@ impl DriversInternals for Drivers {
             }
         }
 
-        Ok(Factories(self.factories))
+        Ok(Factories {
+            drivers: self.factories,
+            around: self.around,
+        })
     }
 }
 

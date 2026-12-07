@@ -336,3 +336,216 @@ async fn a_panic_choosing_middleware_fails_the_job() {
 
     app.job(Unchosen).await.assert_failed();
 }
+
+#[derive(Clone)]
+struct RecordAround(&'static str);
+
+impl Middleware for RecordAround {
+    async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        let records = laravel::resolve::<Records>().await?;
+        records.push(format!("{} before", self.0));
+        let result = next.run().await;
+        records.push(match &result {
+            Ok(()) => format!("{} after", self.0),
+            Err(error) => format!("{} after: {error}", self.0),
+        });
+
+        result
+    }
+}
+
+#[middleware]
+async fn record_context_tenant(records: Inject<Records>, next: Next) -> laravel::Result<()> {
+    let tenant = laravel::context::get::<String>("tenant").unwrap_or_else(|| "none".into());
+    records.push(format!("tenant={tenant} before"));
+    let result = next.run().await;
+    records.push(match &result {
+        Ok(()) => format!("tenant={tenant} after"),
+        Err(error) => format!("tenant={tenant} after: {error}"),
+    });
+
+    result
+}
+
+#[derive(Clone)]
+struct DecideAround(Decision);
+
+impl Middleware for DecideAround {
+    async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        Decide(self.0).handle(attempt, next).await
+    }
+}
+
+#[tokio::test]
+async fn global_middleware_wraps_jobs_in_registration_order_around_job_middleware_handle_and_failed() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.queue.default = "sync".into();
+        })
+        .with_services(|app| {
+            app.instance(Records::default());
+            app.queue()
+                .around(RecordAround("first"))
+                .around(RecordAround("second"))
+                .around(record_context_tenant);
+        })
+        .create();
+
+    let expected_with_tenant = [
+        "first before",
+        "second before",
+        "tenant=acme before",
+        "outer before",
+        "inner before",
+        "handled",
+        "inner after",
+        "outer after",
+        "tenant=acme after",
+        "second after",
+        "first after",
+    ];
+
+    app.scope(async || {
+        laravel::context::add("tenant", "acme");
+        Guarded::new(Decision::Run).dispatch().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(take(&app).await, expected_with_tenant, "the sync connection");
+
+    app.scope(async || {
+        laravel::context::add("tenant", "acme");
+        Guarded::new(Decision::Run).dispatch_sync().await
+    })
+    .await
+    .unwrap();
+    assert_eq!(take(&app).await, expected_with_tenant, "dispatch_sync");
+
+    app.job(Guarded::new(Decision::Run)).await.assert_succeeded();
+    assert_eq!(
+        take(&app).await,
+        [
+            "first before",
+            "second before",
+            "tenant=none before",
+            "outer before",
+            "inner before",
+            "handled",
+            "inner after",
+            "outer after",
+            "tenant=none after",
+            "second after",
+            "first after",
+        ],
+        "a test attempt"
+    );
+
+    let error = app
+        .scope(async || {
+            laravel::context::add("tenant", "acme");
+            Guarded::new(Decision::Run).then("error").dispatch().await
+        })
+        .await
+        .unwrap_err();
+    assert!(error.is::<Broke>(), "{error}");
+    assert_eq!(
+        take(&app).await,
+        [
+            "first before",
+            "second before",
+            "tenant=acme before",
+            "outer before",
+            "inner before",
+            "handled",
+            "inner after: the handler broke",
+            "outer after: the handler broke",
+            "tenant=acme after: the handler broke",
+            "second after: the handler broke",
+            "first after: the handler broke",
+            "first before",
+            "second before",
+            "tenant=acme before",
+            "failed hook: the handler broke",
+            "tenant=acme after",
+            "second after",
+            "first after",
+        ],
+        "global middleware wraps both the failing run and the failed hook with restored context"
+    );
+}
+
+#[tokio::test]
+async fn global_middleware_decisions_control_how_an_attempt_ends() {
+    let app_with = |connection: &'static str, decision: Decision| {
+        Application::configure()
+            .replace_env(Env::default())
+            .with_config(move |config, _| {
+                config.queue.default = connection.into();
+            })
+            .with_services(move |app| {
+                app.instance(Records::default());
+                app.queue()
+                    .around(RecordAround("global"))
+                    .around(DecideAround(decision));
+            })
+            .create()
+    };
+
+    let app = app_with("discard", Decision::Skip);
+    app.job(Guarded::new(Decision::Run)).await.assert_succeeded();
+    assert_eq!(take(&app).await, ["global before", "global after"]);
+
+    let app = app_with("discard", Decision::Release);
+    app.job(Guarded::new(Decision::Run))
+        .await
+        .assert_released_after(30.seconds());
+    assert_eq!(take(&app).await, ["global before", "global after"]);
+
+    let app = app_with("discard", Decision::Delete);
+    app.job(Guarded::new(Decision::Run)).await.assert_deleted();
+    assert_eq!(take(&app).await, ["global before", "global after"]);
+
+    let app = app_with("discard", Decision::Fail);
+    app.job(Guarded::new(Decision::Run))
+        .await
+        .assert_failed_with::<Refused>();
+    assert_eq!(take(&app).await, ["global before", "global after"]);
+
+    let app = app_with("discard", Decision::Error);
+    app.job(Guarded::new(Decision::Run))
+        .await
+        .assert_failed_with::<Refused>();
+    assert_eq!(
+        take(&app).await,
+        ["global before", "global after: the middleware refused"]
+    );
+
+    let app = app_with("discard", Decision::Panic);
+    app.job(Guarded::new(Decision::Run)).await.assert_failed();
+    let records = take(&app).await;
+    assert!(
+        records.len() == 2
+            && records[0] == "global before"
+            && records[1].starts_with("global after: ")
+            && records[1].ends_with("the middleware panicked"),
+        "a panic in global middleware reaches outer global middleware as an error: {records:?}"
+    );
+
+    let app = app_with("discard", Decision::ReleaseOnError);
+    app.job(Guarded::new(Decision::Run).then("error"))
+        .await
+        .assert_released_after(1.minutes());
+    assert_eq!(
+        take(&app).await,
+        [
+            "global before",
+            "outer before",
+            "inner before",
+            "handled",
+            "inner after: the handler broke",
+            "outer after: the handler broke",
+            "global after",
+        ]
+    );
+}

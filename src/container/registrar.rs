@@ -316,9 +316,11 @@ impl Registrar {
         &mut self.social
     }
 
-    /// Returns the queue drivers, to register a named driver. The driver's factory creates the
-    /// driver of each connection that uses it, when a job is first pushed to the connection or a
-    /// worker first works it. See [`Drivers`](crate::queue::Drivers) for writing a driver.
+    /// Returns the queue configuration, to register a named driver with
+    /// [`Drivers::extend`](crate::queue::Drivers::extend) or middleware around every job with
+    /// [`Drivers::around`](crate::queue::Drivers::around). A driver's factory creates the driver of
+    /// each connection that uses it, when a job is first pushed to the connection or a worker first
+    /// works it. See [`Drivers`](crate::queue::Drivers) for writing a driver.
     pub const fn queue(&mut self) -> &mut crate::queue::Drivers {
         &mut self.queue
     }

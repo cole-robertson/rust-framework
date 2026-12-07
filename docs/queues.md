@@ -26,6 +26,7 @@
 - [Job middleware](#job-middleware)
     - [Defining middleware](#defining-middleware)
     - [Assigning middleware to jobs](#assigning-middleware-to-jobs)
+    - [Wrapping every job](#wrapping-every-job)
 - [Job chains](#job-chains)
     - [Adding jobs to the chain](#adding-jobs-to-the-chain)
     - [Chain failures](#chain-failures)
@@ -846,6 +847,32 @@ impl SendNewsletter {
 ```
 
 A job's [`timeout`](#job-options) applies to its middleware and `handle` method together. Middleware runs wherever the job executes, including on the `sync` connection and in [test attempts](#testing-a-job).
+
+<a name="wrapping-every-job"></a>
+### Wrapping every job
+
+Per-job middleware runs after Laravel reloads the job's [models](#models-in-jobs) and does not wrap the job's [`failed` hook](#handling-failures). To wrap every queued job — including model restoration, per-job middleware, `handle`, and `failed` — register middleware with `app.queue().around(...)` in `with_services` or a [service provider](packages.md):
+
+```rust
+use laravel::context;
+use laravel::db;
+use laravel::queue::{Next, middleware};
+
+#[middleware]
+async fn use_tenant_connection(next: Next) -> laravel::Result<()> {
+    if let Some(connection) = context::get::<String>("tenant_connection") {
+        db::using_connection(connection, next.run()).await
+    } else {
+        next.run().await
+    }
+}
+
+Application::configure().with_services(|app| {
+    app.queue().around(use_tenant_connection);
+});
+```
+
+Global middleware runs after the job's dispatched [context values](context.md#adding-to-the-context) are restored, in registration order (first registered outermost). Middleware passed to `around` must implement `Clone` and `Sync`; parameterless `#[middleware]` functions implement both automatically.
 
 <a name="job-chains"></a>
 ## Job chains
