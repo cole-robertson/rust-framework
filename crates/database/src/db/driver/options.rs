@@ -405,6 +405,12 @@ pub(crate) fn parse_sqlite_url(raw: &str) -> Result<SqliteOptions> {
                         crate::error::fail(format!("unknown value {value:?} for `statement_cache_capacity`"))
                     })?;
                 }
+                "vfs" => {
+                    if value.is_empty() {
+                        return Err(crate::error::fail("unknown value \"\" for SQLite `vfs`"));
+                    }
+                    options.vfs = Some(value.into_owned());
+                }
                 _ => {}
             }
         }

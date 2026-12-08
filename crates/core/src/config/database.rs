@@ -969,6 +969,8 @@ pub struct SqliteOptions {
     pub foreign_keys: bool,
     /// Maximum prepared statements cached per physical connection. Defaults to `100`.
     pub statement_cache_capacity: usize,
+    /// Custom SQLite VFS name passed to `sqlite3_open_v2` (for example `unix-none` or a registered VFS).
+    pub vfs: Option<String>,
 }
 
 #[cfg(feature = "database-sqlite")]
@@ -994,6 +996,7 @@ impl SqliteOptions {
             busy_timeout: ExactDuration::new(Duration::from_secs(5)),
             foreign_keys: true,
             statement_cache_capacity: 100,
+            vfs: None,
         }
     }
 
@@ -1058,6 +1061,13 @@ impl SqliteOptions {
     #[must_use]
     pub const fn statement_cache_capacity(mut self, capacity: usize) -> Self {
         self.statement_cache_capacity = capacity;
+        self
+    }
+
+    #[must_use]
+    pub fn vfs(mut self, vfs: impl Into<String>) -> Self {
+        let vfs = vfs.into();
+        self.vfs = (!vfs.is_empty()).then_some(vfs);
         self
     }
 }

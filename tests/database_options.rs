@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use laravel::config::Env;
-use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source};
+use laravel::config::database::{ConnectionConfig, Database, Endpoint, Host, Source, SqliteOptions};
 use laravel::db::{DatabaseManager, Driver};
 
 fn manager() -> DatabaseManager {
@@ -92,6 +92,49 @@ async fn sqlite_urls_accept_journal_mode_synchronous_and_busy_timeout() -> larav
             .await
             .contains("journal_mode")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_vfs_option_and_url_parameter_are_forwarded_to_sqlite() -> laravel::Result<()> {
+    // A valid built-in SQLite VFS opens cleanly via both URL query parameter and builder option.
+    #[cfg(unix)]
+    {
+        let directory = tempfile::tempdir()?;
+        let url_conn = manager().connect(ConnectionConfig::new(format!(
+            "sqlite://{}?mode=rwc&vfs=unix-none",
+            directory.path().join("vfs-url.sqlite").display()
+        )))?;
+        assert_eq!(url_conn.query("SELECT 1").scalar::<i64>().await?, Some(1));
+
+        let opts_conn = manager().connect(ConnectionConfig::sqlite(
+            SqliteOptions::new()
+                .filename(directory.path().join("vfs-opts.sqlite"))
+                .create_if_missing(true)
+                .vfs("unix-none"),
+        ))?;
+        assert_eq!(opts_conn.query("SELECT 2").scalar::<i64>().await?, Some(2));
+    }
+
+    // An unregistered VFS name must fail to open instead of silently falling back to the default VFS.
+    let unknown_url = manager().connect(ConnectionConfig::new("sqlite::memory:?vfs=no_such_sqlite_vfs"))?;
+    assert!(unknown_url.query("SELECT 1").select().await.is_err());
+
+    let unknown_opts = manager().connect(ConnectionConfig::sqlite(
+        SqliteOptions::new().vfs("no_such_sqlite_vfs"),
+    ))?;
+    assert!(unknown_opts.query("SELECT 1").select().await.is_err());
+
+    // An empty `?vfs=` query parameter is rejected cleanly.
+    let empty_err = manager()
+        .connect(ConnectionConfig::new("sqlite::memory:?vfs="))?
+        .query("SELECT 1")
+        .select()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(empty_err.contains("vfs"), "unexpected error: {empty_err}");
+
     Ok(())
 }
 

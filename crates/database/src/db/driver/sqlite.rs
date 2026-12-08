@@ -400,12 +400,21 @@ fn open_sqlite(options: &SqliteOptions) -> Result<Connection, DatabaseError> {
     let conn = if in_memory {
         if options.shared_cache {
             flags |= OpenFlags::SQLITE_OPEN_URI;
-            Connection::open_with_flags("file::memory:?cache=shared", flags)
+            match options.vfs.as_deref() {
+                Some(vfs) => Connection::open_with_flags_and_vfs("file::memory:?cache=shared", flags, vfs),
+                None => Connection::open_with_flags("file::memory:?cache=shared", flags),
+            }
         } else {
-            Connection::open_in_memory_with_flags(flags)
+            match options.vfs.as_deref() {
+                Some(vfs) => Connection::open_in_memory_with_flags_and_vfs(flags, vfs),
+                None => Connection::open_in_memory_with_flags(flags),
+            }
         }
     } else {
-        Connection::open_with_flags(&options.filename, flags)
+        match options.vfs.as_deref() {
+            Some(vfs) => Connection::open_with_flags_and_vfs(&options.filename, flags, vfs),
+            None => Connection::open_with_flags(&options.filename, flags),
+        }
     }
     .map_err(map_rusqlite_error)?;
 
