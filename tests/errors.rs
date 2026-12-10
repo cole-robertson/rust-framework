@@ -1710,13 +1710,20 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
     assert!(
         fail_frames.iter().any(|frame| {
             frame.in_app
-                && frame.function.is_some()
+                && frame.function.as_deref().is_some_and(|name| !has_symbol_hash(name))
                 && frame
                     .file
                     .as_deref()
                     .is_some_and(|file| file.ends_with("tests/errors.rs"))
         }),
-        "expected an in-app frame pointing to tests/errors.rs: {fail_frames:?}"
+        "expected an in-app frame pointing to tests/errors.rs without a trailing rustc hash: {fail_frames:?}"
+    );
+    assert!(
+        fail_frames
+            .iter()
+            .filter_map(|frame| frame.function.as_deref())
+            .all(|name| !has_symbol_hash(name)),
+        "function names should strip rustc's trailing symbol hash: {fail_frames:?}"
     );
 
     let (panic_msg, panic_frames) = &reported[1];
@@ -1726,17 +1733,44 @@ async fn capture_backtraces_captures_frames_for_server_errors_and_panics_outside
         "expected full backtrace frames for panic, got {panic_frames:?}"
     );
     assert!(
-        panic_frames.iter().any(|frame| frame.in_app),
-        "expected an in-app frame for caught panic: {panic_frames:?}"
+        panic_frames[0].in_app
+            && panic_frames[0]
+                .file
+                .as_deref()
+                .is_some_and(|file| file.ends_with("tests/errors.rs")),
+        "panic trace should start at the panicking handler, not panic-hook machinery: {:?}",
+        panic_frames[0]
     );
 }
 
+fn has_symbol_hash(name: &str) -> bool {
+    name.rsplit_once("::h")
+        .is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("mapped client error")]
+struct MappedClientError;
+
+#[derive(Debug, thiserror::Error, laravel::errors::Status)]
+#[error("overridden to server error")]
+#[status(404)]
+struct OverriddenToServerError;
+
+#[derive(Debug, thiserror::Error)]
+#[error("ignored server error")]
+struct IgnoredServerError;
+
 #[tokio::test]
-async fn capture_backtraces_skips_client_errors() {
+async fn capture_backtraces_respects_status_mappings_and_dont_report() {
     let app = Application::configure()
         .replace_env(Env::from_iter([("APP_DEBUG", "false")]))
         .with_errors(|errors, _| {
-            errors.capture_backtraces(true);
+            errors
+                .capture_backtraces(true)
+                .status::<MappedClientError>(404)
+                .status::<OverriddenToServerError>(503)
+                .dont_report::<IgnoredServerError>();
         })
         .create();
 
@@ -1744,12 +1778,17 @@ async fn capture_backtraces_skips_client_errors() {
         let not_found = laravel::abort(404);
         let payment_required = laravel::Error::new(402, std::io::Error::other("card declined"));
         let derived_client: laravel::Error = DomainValidationError.into();
+        let mapped_client: laravel::Error = MappedClientError.into();
+        let ignored_server: laravel::Error = IgnoredServerError.into();
         let server_error = laravel::Error::msg("unexpected failure");
+        let overridden_server: laravel::Error = OverriddenToServerError.into();
 
         for (label, error) in [
             ("abort(404)", not_found),
             ("Error::new(402)", payment_required),
             ("#[status(422)]", derived_client),
+            ("errors.status(404)", mapped_client),
+            ("dont_report", ignored_server),
         ] {
             let frames = error.frames();
             assert_eq!(
@@ -1763,11 +1802,21 @@ async fn capture_backtraces_skips_client_errors() {
             );
         }
 
-        let server_frames = server_error.frames();
-        assert!(
-            server_frames.len() > 1,
-            "5xx error should capture a backtrace when capture_backtraces(true): {server_frames:?}"
-        );
+        for (label, error) in [
+            ("Error::msg", server_error),
+            ("errors.status(503) override", overridden_server),
+        ] {
+            let server_frames = error.frames();
+            assert!(
+                server_frames.len() > 1,
+                "{label} should capture a backtrace when capture_backtraces(true): {server_frames:?}"
+            );
+            assert_eq!(
+                error.frames(),
+                server_frames,
+                "{label} should return identical cached frames on repeated calls"
+            );
+        }
     })
     .await;
 }

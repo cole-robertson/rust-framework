@@ -122,6 +122,12 @@ impl Reporter {
         self.capture_backtraces
     }
 
+    /// Whether `error`'s type was registered with `dont_report`.
+    #[must_use]
+    pub(crate) fn is_ignored(&self, error: &Error) -> bool {
+        self.ignored.iter().any(|ignored| ignored(error))
+    }
+
     /// The status the error responds with, and the error whose type gave it, when its type did.
     pub fn status_of<'e>(&self, error: &'e Error) -> (StatusCode, Option<&'e (dyn StdError + 'static)>) {
         if let Some(status) = error.given_status() {
@@ -139,7 +145,7 @@ impl Reporter {
     }
 
     pub fn report_with(&self, error: &Error, status: StatusCode, console_rendered: bool) -> bool {
-        if !status.is_server_error() || self.ignored.iter().any(|ignored| ignored(error)) {
+        if !status.is_server_error() || self.is_ignored(error) {
             return false;
         }
 

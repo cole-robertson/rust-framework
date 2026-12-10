@@ -25,6 +25,7 @@ use crate::rate_limit::TooManyAttemptsInternals as _;
 pub(crate) use self::boundary::RenderRequest;
 #[doc(hidden)]
 pub use self::boundary::ResponseBoundary;
+pub use laravel_core::error::Frame;
 
 /// Give an error type a response status with `#[status(..)]`, or give each variant of an enum its
 /// own status. When `?` converts an error of the type, the error responds with that status, as
@@ -64,7 +65,6 @@ pub use self::boundary::ResponseBoundary;
 /// #[status(42)]
 /// struct NotAStatus;
 /// ```
-pub use laravel_core::error::Frame;
 pub use laravel_rust_macros::Status;
 
 pub use self::report::__Status;

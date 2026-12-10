@@ -433,8 +433,8 @@ impl Context {
         self
     }
 
-    pub(crate) fn captures_error_backtraces(&self) -> bool {
-        self.state.app.reporter.capture_backtraces()
+    pub(crate) fn reporter(&self) -> &Reporter {
+        &self.state.app.reporter
     }
 
     /// Returns the context of the current task, or `None` outside the application, such as in a

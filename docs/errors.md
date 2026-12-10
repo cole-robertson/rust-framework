@@ -397,7 +397,18 @@ errors.report_all(|error| {
 });
 ```
 
-By default, Laravel captures full stack traces only when `APP_DEBUG=true`. If an error reporter needs stack traces in production as well, call `errors.capture_backtraces(true)` inside `with_errors`. Laravel captures unresolved backtraces for `5xx` failures and caught panics, skips expected `4xx` client errors, resolves symbols lazily only when `error.frames()` is called, and continues to keep stack traces out of HTTP responses while `APP_DEBUG=false`.
+By default, Laravel captures stack traces only when `APP_DEBUG=true`. If your error reporter needs stack traces in production, enable `capture_backtraces` inside `with_errors` and read the frames with `error.frames()`:
+
+```rust
+errors
+    .capture_backtraces(true)
+    .report_all(|error| {
+        let frames = error.frames();
+        // Send the error and its stack frames to your error tracker...
+    });
+```
+
+Laravel captures backtraces only for `5xx` failures and caught panics, skips `4xx` client errors, and keeps stack traces out of HTTP responses while `APP_DEBUG=false`. To include source file names and line numbers in release builds, add `debug = "line-tables-only"` under `[profile.release]` in your `Cargo.toml`.
 
 If your error tracker integrates with `tracing`, such as Sentry, you don't need a custom reporter. Laravel logs every failure at the `error` level, so [adding the tracker's tracing layer](logging.md#sentry) captures them automatically.
 
@@ -486,7 +497,7 @@ Inside reporters, responders, and tests, you may inspect a `laravel::Error` with
 | `downcast_ref::<PaymentError>()` | The underlying `PaymentError`, if it is one. |
 | `chain()` | Its context messages, followed by the error and its causes. |
 | `location()` | Where it was created (for example, `src/http/handlers/orders.rs:42:31`). |
-| `frames()` | Structured stack [`Frame`](https://docs.rs/laravel-rust/latest/laravel/errors/struct.Frame.html) values (`function`, `file`, `line`, `column`, `in_app`) when a backtrace was captured, or a single frame from `location()`. |
+| `frames()` | Structured stack `Frame` values (`function`, `file`, `line`, `column`, `in_app`), most recent call first, or a single frame from `location()`. |
 
 <a name="testing-errors"></a>
 ## Testing errors
