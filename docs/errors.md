@@ -404,7 +404,8 @@ errors
     .capture_backtraces(true)
     .report_all(|error| {
         let frames = error.frames();
-        // Send the error and its stack frames to your error tracker...
+
+        // ...
     });
 ```
 
